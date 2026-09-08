@@ -35,14 +35,7 @@ MIN_TARGETS = 2
 
 
 def split_users(ratings, seed=42, val_frac=0.10, test_frac=0.20):
-    """
-    Divide the users into three disjoint groups.
-
-    Returns three arrays of user ids. A user appears in exactly one.
-
-    The seed fixes the split, so every experiment sees the same users and
-    results remain comparable between runs.
-    """
+    
     users = ratings["user"].unique()
 
     # A random number generator with a fixed starting point. Same seed,
@@ -62,16 +55,8 @@ def split_users(ratings, seed=42, val_frac=0.10, test_frac=0.20):
 
 
 def build_histories(ratings):
-    """
-    Reorganise the ratings table into one entry per user.
-
-    Returns a dictionary mapping each user id to their ratings, sorted by
-    time. Sorting matters: MovieLens does not guarantee that a user's rows
-    arrive in chronological order, and 'the first k ratings' is meaningless
-    unless we impose that order ourselves.
-
-    Each value is a DataFrame with columns: item, rating, timestamp.
-    """
+   
+   
     ordered = ratings.sort_values(["user", "timestamp"])
 
     histories = {}
@@ -146,9 +131,6 @@ def _check_no_leakage(histories, n_users=200, seed=0):
     """
     Verify that no target ever appears in its own support.
 
-    This is the failure that would inflate every result in the paper
-    without producing an error message, so it is worth testing directly
-    rather than trusting the code to be correct.
     """
     rng = np.random.default_rng(seed)
     users = list(histories.keys())[:n_users]
