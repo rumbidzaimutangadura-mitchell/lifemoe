@@ -14,49 +14,7 @@ Three things the model needs that are not ratings:
         The gate reads this, and nothing else.
 
 
-DESIGN DECISIONS
-----------------
 
-These four choices are not forced by the method and should be stated in
-the experimental section of the paper.
-
-1. Zip codes are reduced to their first digit.
-   MovieLens records a full five-digit zip for each user, which takes
-   thousands of distinct values and cannot be one-hot encoded without
-   producing a vector wider than the number of users. Only the first
-   digit is kept, corresponding to a broad postal region of the United
-   States, which gives ten columns. Together with gender, age band and
-   occupation the attribute vector is roughly forty dimensions.
-
-2. Profile completeness is constant on this dataset.
-   The gate reads four features, one of which is the proportion of
-   registration fields a user has filled in. Every MovieLens user has all
-   four fields present, so this feature is 1.0 for everyone and carries no
-   information. The scaler detects the zero variance and leaves it
-   unscaled rather than dividing by zero, so nothing breaks, but the gate
-   has three informative inputs on this dataset rather than four. The
-   feature is retained because it is informative wherever registration
-   records are incomplete, and because removing it would make the gate's
-   input differ between datasets.
-
-3. Prediction time is taken from the target rating.
-   Two of the gate's features are elapsed times, and an elapsed time needs
-   a point to measure from. A deployed system always knows the current
-   time, but MovieLens is a static file with no clock and no registration
-   dates, so a reference must be chosen. We use the timestamp of the
-   rating being predicted. This reveals when a user was active, not what
-   they thought of anything, and it mirrors the deployed case where the
-   time of a request is always known. The alternative, fixing a single
-   reference for the whole dataset, would make recency meaningless for
-   any user whose activity ended early.
-
-4. Item vectors are computed once and cached.
-   Encoding is the only slow step in the pipeline: a few minutes on a CPU,
-   seconds on a GPU. The result is written to data/processed/, which is
-   excluded from version control because computed data does not belong in
-   a code repository. A consequence is that a fresh environment, such as a
-   new Kaggle session, encodes again on first use. This is quick on a GPU
-   and the result is reused for the rest of that session.
 """
 
 from pathlib import Path
@@ -359,3 +317,13 @@ if __name__ == "__main__":
     print(f"  std:  {np.round(scaler.std, 2)}")
     print("  note: the fourth standard deviation is 1.0 by substitution, "
           "not measurement")
+
+    states_arr = np.array(states)
+    print("\n  age (days):     "
+          f"min {states_arr[:,1].min():.2f}  "
+          f"median {np.median(states_arr[:,1]):.2f}  "
+          f"max {states_arr[:,1].max():.2f}")
+    print("  recency (days): "
+          f"min {states_arr[:,2].min():.2f}  "
+          f"median {np.median(states_arr[:,2]):.2f}  "
+          f"max {states_arr[:,2].max():.2f}")
