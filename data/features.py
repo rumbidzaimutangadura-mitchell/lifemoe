@@ -46,7 +46,7 @@ def build_user_attributes(users=None):
 
     Gender, age band and occupation are small categorical sets and are
     one-hot encoded directly. The zip code is reduced to its first digit
-    first; see decision 1 at the top of this file.
+    first.
 
     Returns
       matrix    an array with one row per user
@@ -83,10 +83,7 @@ def profile_completeness(users=None):
     """
     The proportion of registration fields each user has filled in.
 
-    Returns 1.0 for every MovieLens user, since the dataset has no missing
-    values; see decision 2 at the top of this file. The function exists so
-    that a dataset with incomplete records can be substituted without
-    changing anything that calls it.
+    Returns 1.0 for every MovieLens user, since the dataset has no missing values.
     """
     if users is None:
         users = load_users()
@@ -113,13 +110,7 @@ def item_text(items):
 
 
 def encode_items(items=None, force=False):
-    """
-    Produce a vector for every film and save it.
-
-    The only slow step in the pipeline; see decision 4 at the top of this
-    file. Set force=True to encode again, for instance after changing the
-    encoder or the text format.
-    """
+    
     if ITEM_VECTORS.exists() and not force:
         vectors = np.load(ITEM_VECTORS)
         item_ids = np.load(ITEM_IDS)
@@ -162,33 +153,8 @@ DAY = 86400.0
 
 
 def lifecycle_state(support, predict_time, completeness=1.0):
-    """
-    Describe how much evidence the system holds about a user.
+    
 
-    This is what the gate reads. It says nothing about the user's tastes,
-    only about the quantity, age and completeness of what is known, which
-    keeps the weighting decision separate from the personalisation the
-    experts perform.
-
-    support       the ratings the model is allowed to read
-    predict_time  when the prediction is being made; see decision 3 at the
-                  top of this file
-    completeness  the proportion of registration fields filled in. Always
-                  1.0 on MovieLens; see decision 2
-
-    Returns four numbers:
-      0  log(1 + k), the number of ratings on a logarithmic scale. The
-         logarithm is used because the step from one rating to five
-         changes what the system knows far more than the step from one
-         hundred to one hundred and four, and a raw count would treat the
-         two as equal.
-      1  days since the first rating, which distinguishes a new account
-         from a dormant one holding the same number of ratings
-      2  days since the most recent rating, which discounts a history that
-         is long but stale
-      3  the proportion of registration fields completed. Constant on this
-         dataset and therefore uninformative here; see decision 2.
-    """
     k = len(support)
 
     if k == 0:
@@ -210,19 +176,7 @@ def lifecycle_state(support, predict_time, completeness=1.0):
 
 
 class StateScaler:
-    """
-    Standardise the state features.
-
-    The four features are on wildly different scales: log(1 + k) is a small
-    number, days since the first rating can be in the hundreds. A network
-    reads them together, so they must be brought to comparable ranges or
-    the larger ones dominate.
-
-    The mean and standard deviation are computed once on the training set
-    and then applied unchanged. They become part of the model: recomputing
-    them on different data would change the gate's behaviour, so they are
-    saved and loaded alongside the weights.
-    """
+   
 
     def __init__(self):
         self.mean = None
