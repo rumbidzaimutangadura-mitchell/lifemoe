@@ -17,7 +17,10 @@ Two jobs:
 import numpy as np
 import pandas as pd
 
-from movielens import load_ratings
+try:
+    from data.movielens import load_ratings
+except ImportError:
+    from movielens import load_ratings
 
 
 # The truncation lengths we draw from during training.

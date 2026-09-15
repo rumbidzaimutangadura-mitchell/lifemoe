@@ -22,7 +22,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from movielens import load_users, load_items
+try:
+    from data.movielens import load_users, load_items
+except ImportError:
+    from movielens import load_users, load_items
 
 
 # Where computed features are cached. Excluded from version control.
