@@ -27,10 +27,10 @@ import torch
 from torch.utils.data import Dataset
 
 try:
-    from data.splits import truncate, usable_k_values
+    from data.splits import truncate, usable_k_values, K_VALUES
     from data.features import lifecycle_state
 except ImportError:
-    from splits import truncate, usable_k_values
+    from splits import truncate, usable_k_values, K_VALUES
     from features import lifecycle_state
 
 
@@ -41,13 +41,7 @@ class LifecycleDataset(Dataset):
                  mode="pairs", seed=0):
         """
         users           which users this split contains
-        histories       the dictionary of per-user rating tables
-        item_index      maps an item id to a row in the item table
-        attributes      the one-hot attribute matrix, one row per user
-        user_row        maps a user id to a row in that matrix
-        scaler          fitted StateScaler, or None to leave state raw
-        sample_targets  True during training, False at evaluation
-        mode            "pairs" or "sample"
+        ...
         """
         self.users = list(users)
         self.histories = histories
@@ -78,7 +72,7 @@ class LifecycleDataset(Dataset):
             user = self.users[i]
             # A fresh k each time the example is drawn, so the same user
             # appears at different phases across epochs.
-            options = usable_k_values(self.histories[user])
+            options = usable_k_values(self.histories[user], self.k_values)
             k = int(self.rng.choice(options))
         else:
             user, k = self.pairs[i]

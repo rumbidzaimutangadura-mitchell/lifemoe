@@ -52,6 +52,9 @@ def parse_args():
                    help="epochs over which it is annealed to zero")
     p.add_argument("--mode", default="pairs", choices=["pairs", "sample"])
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--max-train-k", type=int, default=None,
+                   help="train only on truncations up to this length; "
+                        "evaluation always uses the full set")
     p.add_argument("--tag", default="lifemoe")
     return p.parse_args()
 
@@ -154,14 +157,23 @@ def main():
     scaler = StateScaler().fit(states)
     scaler.save(RESULTS / f"{args.tag}_scaler.npz")
 
-    def make(users, sample_targets, mode):
+        # Training may be restricted to a range of truncation lengths so that
+    # an expert is fitted where it is meant to operate. Validation and
+    # test always use the full set, so the comparison is unaffected.
+    if args.max_train_k is None:
+        train_k = None
+    else:
+        train_k = [k for k in K_VALUES if k <= args.max_train_k]
+        print(f"  training truncations restricted to {train_k}")
+
+    def make(users, sample_targets, mode, k_values=None):
         return LifecycleDataset(
             users, histories, item_index, attributes, user_row,
             scaler=scaler, sample_targets=sample_targets,
-            mode=mode, seed=args.seed,
+            mode=mode, seed=args.seed, k_values=k_values,
         )
 
-    train_set = make(train_users, True, args.mode)
+    train_set = make(train_users, True, args.mode, k_values=train_k)
     val_set = make(val_users, False, "pairs")
     test_set = make(test_users, False, "pairs")
 
