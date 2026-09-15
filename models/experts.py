@@ -1,13 +1,143 @@
 """
-The experts.
+The three experts.
 
 Each takes what is known about a user and returns a vector in the item
-space, so that their outputs are comparable and can be blended. Only
-Expert C is implemented here; A and B follow at the next stage.
+space, so their outputs are comparable and can be blended. None of them
+scores anything: the blend and the single inner product happen in
+lifemoe.py, which is what makes the framework a mixture rather than an
+ensemble of separately scored models.
+
+  Expert A   attribute mapping
+  Expert B   meta-learned modulation
+  Expert C   asymmetric factorisation
 """
 
 import torch
 import torch.nn as nn
+
+
+class ExpertA(nn.Module):
+    """
+    Attribute mapping.
+
+    The only component available before any rating exists. It maps the
+    one-hot registration record into the item space through a small
+    feed-forward network, so that training places a user near the items
+    that people with similar records rate highly.
+
+    Nothing user-specific is stored, so a user seen for the first time at
+    prediction is handled exactly like one seen during training.
+    """
+
+    def __init__(self, n_attributes, d, hidden=256, dropout=0.1):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(n_attributes, hidden),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden, hidden),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden, d),
+        )
+
+    def forward(self, attributes):
+        """attributes: (B, n_attributes) -> (B, d)"""
+        return self.net(attributes)
+
+
+class ExpertB(nn.Module):
+    """
+    Meta-learned modulation.
+
+    Addresses the phase in which a few ratings exist but are too sparse
+    for a representation to be estimated from them directly. It does not
+    estimate one. Instead it is meta-learned across users: training
+    exposes it to many short histories and teaches it how a preference is
+    inferred from one, so the knowledge required to interpret three
+    ratings comes from other users rather than from the three ratings
+    themselves.
+
+    The history is summarised, a hypernetwork turns that summary into a
+    scale and a shift, and those modulate a shared transformation:
+
+        z_B = gamma * phi(h) + beta,   (gamma, beta) = g(h)
+
+    Only the scale and shift are user-specific, and both are produced in a
+    forward pass, so no gradient computation is required when a user is
+    served. This is what distinguishes amortised adaptation from the
+    gradient-step meta-learning it replaces.
+
+    Expert B and Expert C read the same history. Expert C is a fixed
+    linear rule whose vector is unbiased but has high variance when few
+    terms contribute. Expert B is a learned non-linear function fitted on
+    short histories, so it can express a response a weighted sum cannot,
+    and can draw on regularities observed across users when the individual
+    signal is weak.
+    """
+
+    def __init__(self, d, hidden=256, dropout=0.1):
+        super().__init__()
+
+        # The shared transformation that the modulation acts on.
+        self.phi = nn.Sequential(
+            nn.Linear(d, hidden),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden, d),
+        )
+
+        # The hypernetwork. It produces two vectors of length d, packed
+        # into one output of length 2d and split afterwards.
+        self.hyper = nn.Sequential(
+            nn.Linear(d, hidden),
+            nn.ReLU(),
+            nn.Linear(hidden, 2 * d),
+        )
+
+        # The scale starts at one and the shift at zero, so an untrained
+        # modulation leaves phi's output unchanged rather than destroying
+        # it. Without this the expert begins by multiplying its own
+        # transformation by noise.
+        nn.init.zeros_(self.hyper[-1].weight)
+        nn.init.zeros_(self.hyper[-1].bias)
+
+    def summarise(self, item_vectors, residuals, mask):
+        """
+        Reduce a variable-length history to a single vector.
+
+        Each rated item contributes its vector, weighted by how far the
+        rating departed from the baseline, and the result is averaged.
+        Averaging rather than summing keeps the summary on the same scale
+        whether the history holds three ratings or fifty, which matters
+        because the hypernetwork reading it is shared across all lengths.
+
+        item_vectors  (B, L, d)
+        residuals     (B, L)
+        mask          (B, L)
+        """
+        weighted = item_vectors * (residuals * mask).unsqueeze(-1)
+        total = weighted.sum(dim=1)                       # (B, d)
+        count = mask.sum(dim=1, keepdim=True).clamp(min=1.0)
+        return total / count
+
+    def forward(self, item_vectors, residuals, mask):
+        """Returns (B, d)."""
+        h = self.summarise(item_vectors, residuals, mask)
+
+        # Split the hypernetwork's output into a scale and a shift. The
+        # scale is offset by one so that zero output means no change.
+        gamma_beta = self.hyper(h)
+        gamma, beta = gamma_beta.chunk(2, dim=-1)
+        gamma = 1.0 + gamma
+
+        z = gamma * self.phi(h) + beta
+
+        # With no ratings the summary is zero, the modulation is inert,
+        # and the expert would contribute a constant. Zeroing it makes
+        # that explicit rather than leaving a learned bias in place.
+        has_history = (mask.sum(dim=1, keepdim=True) > 0).float()
+        return z * has_history
 
 
 class ExpertC(nn.Module):
@@ -15,132 +145,46 @@ class ExpertC(nn.Module):
     Asymmetric factorisation.
 
     Ordinary matrix factorisation stores a vector for each user, learned
-    during training. That fails twice over here: a user who registers
+    during training. That fails twice here: a user who registers
     afterwards has no vector at all, and a user who was present has one
-    that is frozen until the next training run, so it does not reflect the
-    ratings they add in the meantime.
+    frozen until the next training run, so it does not reflect the ratings
+    they add in the meantime.
 
     The asymmetric formulation drops the stored user vector and builds one
     from the items the user has rated:
 
-        z_u = |R(u)|^(-1/2) * sum_j (r_uj - b_uj) * x_j
+        z_C = |R(u)|^(-1/2) * sum_j (r_uj - b_uj) * x_j
 
-    Each rated item contributes its factor, scaled by how far the rating
-    departed from what the baseline expected. An item rated above
-    expectation is added, one rated below is subtracted, and one rated as
-    expected contributes nothing. Dislike therefore carries information,
-    which is what explicit feedback provides and binary interaction data
-    cannot.
+    An item rated above expectation is added, one rated below is
+    subtracted, and one rated as expected contributes nothing. Dislike
+    therefore carries information, which is what explicit feedback
+    provides and binary interaction data cannot.
 
-    Two consequences. The vector is built rather than stored, so it exists
-    for any user and is recomputed the moment a rating arrives. And it is
-    defined at every history length: with no ratings the sum is empty and
-    the prediction falls back to the bias terms.
+    The factors x_j are a separate table from the item vectors E used for
+    scoring. One describes what an item is like; the other describes what
+    rating it says about the person who rated it.
     """
 
-    def __init__(self, n_items, item_vectors, mu):
+    def __init__(self, n_items, d):
         super().__init__()
-
-        d = item_vectors.shape[1]
-
-        # E, the table every expert scores against. Initialised from the
-        # sentence encoder so that a film has a sensible position before
-        # anyone has rated it, then refined during training.
-        self.item_table = nn.Embedding.from_pretrained(
-            torch.as_tensor(item_vectors, dtype=torch.float32),
-            freeze=False,
-        )
-
-        # x_j, the factors summed to build the user vector. A separate
-        # table from E: one describes an item for scoring, the other
-        # describes what rating it says about the person who rated it.
         self.item_factors = nn.Embedding(n_items, d)
         nn.init.normal_(self.item_factors.weight, std=0.01)
 
-        # b_i, how much better or worse an item is received than average.
-        self.item_bias = nn.Embedding(n_items, 1)
-        nn.init.zeros_(self.item_bias.weight)
-
-        # The global mean rating. Fixed, not learned, so it is registered
-        # as a buffer rather than a parameter. Buffers move to the GPU
-        # with the model and are saved alongside the weights.
-        self.register_buffer("mu", torch.tensor(float(mu)))
-
-    def user_bias(self, support_items, support_ratings, support_mask):
+    def forward(self, support_items, residuals, mask):
         """
-        Estimate how generously this user rates.
+        support_items  (B, L) row numbers of the rated items
+        residuals      (B, L) rating minus baseline expectation
+        mask           (B, L) 1 where real, 0 where padding
 
-        Ordinary factorisation stores b_u as a parameter, which a user
-        absent from training does not have. Here it is estimated from the
-        support: the average amount by which their ratings exceed what the
-        global mean and the item biases would predict.
-
-        With no ratings there is nothing to estimate from and the estimate
-        is zero, which leaves the prediction at mu + b_i.
+        Returns (B, d).
         """
-        k = support_mask.sum(dim=1, keepdim=True)          # (B, 1)
+        factors = self.item_factors(support_items)            # (B, L, d)
+        weighted = factors * (residuals * mask).unsqueeze(-1)
+        z = weighted.sum(dim=1)                               # (B, d)
 
-        item_b = self.item_bias(support_items).squeeze(-1)  # (B, L)
-        residual = support_ratings - self.mu - item_b       # (B, L)
-
-        # Padding must not contribute, so it is zeroed before summing.
-        residual = residual * support_mask
-
-        # clamp keeps the division safe when k is zero.
-        return residual.sum(dim=1, keepdim=True) / k.clamp(min=1.0)
-
-    def forward(self, support_items, support_ratings, support_mask):
-        """
-        Build the user vector from the support.
-
-        support_items    (B, L) row numbers of the rated items
-        support_ratings  (B, L) the ratings given
-        support_mask     (B, L) 1 where an entry is real, 0 where padding
-
-        Returns
-          z   (B, d) the user vector
-          bu  (B, 1) the estimated user bias
-        """
-        bu = self.user_bias(support_items, support_ratings, support_mask)
-
-        item_b = self.item_bias(support_items).squeeze(-1)      # (B, L)
-        residual = support_ratings - self.mu - bu - item_b      # (B, L)
-        residual = residual * support_mask
-
-        factors = self.item_factors(support_items)              # (B, L, d)
-
-        # Weight each item's factor by its residual and sum. unsqueeze
-        # adds a trailing dimension so the (B, L) residuals multiply
-        # across the (B, L, d) factors.
-        z = (factors * residual.unsqueeze(-1)).sum(dim=1)       # (B, d)
-
-        # Divide by the square root of the history length, which lets the
+        # Dividing by the square root of the history length lets the
         # vector grow with more evidence without growing without limit.
-        k = support_mask.sum(dim=1, keepdim=True)               # (B, 1)
+        k = mask.sum(dim=1, keepdim=True)
         z = z / k.clamp(min=1.0).sqrt()
 
-        # A user with no ratings gets the zero vector, so this expert
-        # contributes nothing and the prediction rests on the biases.
-        z = z * (k > 0).float()
-
-        return z, bu
-
-    def score(self, z, bu, query_items):
-        """
-        Predict a rating for each target item.
-
-        z            (B, d) the user vector
-        bu           (B, 1) the user bias
-        query_items  (B, Q) row numbers of the items to predict
-
-        Returns (B, Q) predicted ratings.
-        """
-        e = self.item_table(query_items)                  # (B, Q, d)
-        item_b = self.item_bias(query_items).squeeze(-1)  # (B, Q)
-
-        # The dot product of the user vector with each item vector.
-        # unsqueeze(1) turns z into (B, 1, d) so it multiplies across
-        # every target, and the sum runs over the d dimensions.
-        interaction = (e * z.unsqueeze(1)).sum(dim=-1)    # (B, Q)
-
-        return self.mu + bu + item_b + interaction
+        return z * (k > 0).float()
