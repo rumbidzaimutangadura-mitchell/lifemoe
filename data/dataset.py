@@ -38,10 +38,12 @@ class LifecycleDataset(Dataset):
 
     def __init__(self, users, histories, item_index, attributes,
                  user_row, scaler=None, sample_targets=True,
-                 mode="pairs", seed=0):
+                 mode="pairs", seed=0, k_values=None):
         """
-        users           which users this split contains
-        ...
+        k_values  which truncation lengths this split uses. Defaults to
+                  the full set. Restricting it lets an expert be trained
+                  on the regime it is meant to serve, without altering
+                  the evaluation, which always uses the full set.
         """
         self.users = list(users)
         self.histories = histories
@@ -52,12 +54,13 @@ class LifecycleDataset(Dataset):
         self.sample_targets = sample_targets
         self.mode = mode
         self.rng = np.random.default_rng(seed)
+        self.k_values = K_VALUES if k_values is None else list(k_values)
 
         if mode == "pairs":
             self.pairs = [
                 (user, k)
                 for user in self.users
-                for k in usable_k_values(histories[user])
+                for k in usable_k_values(histories[user], self.k_values)
             ]
         elif mode == "sample":
             self.pairs = None
