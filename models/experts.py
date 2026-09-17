@@ -76,7 +76,7 @@ class ExpertB(nn.Module):
     signal is weak.
     """
 
-    def __init__(self, d, hidden=256, dropout=0.1):
+    def __init__(self, d, hidden=256, dropout=0.1, n_state=4):
         super().__init__()
 
         # The shared transformation that the modulation acts on.
@@ -90,7 +90,7 @@ class ExpertB(nn.Module):
         # The hypernetwork. It produces two vectors of length d, packed
         # into one output of length 2d and split afterwards.
         self.hyper = nn.Sequential(
-            nn.Linear(d, hidden),
+            nn.Linear(d + n_state, hidden),
             nn.ReLU(),
             nn.Linear(hidden, 2 * d),
         )
@@ -121,13 +121,21 @@ class ExpertB(nn.Module):
         count = mask.sum(dim=1, keepdim=True).clamp(min=1.0)
         return total / count
 
-    def forward(self, item_vectors, residuals, mask):
-        """Returns (B, d)."""
+    def forward(self, item_vectors, residuals, mask, state):
+        """
+        Returns (B, d).
+
+        The state is passed to the hypernetwork alongside the history
+        summary, so the modulation can depend on how many ratings that
+        summary rests on. Without it the expert treats a summary of three
+        ratings exactly as it treats a summary of thirty, and cannot
+        discount evidence it has too little of.
+        """
         h = self.summarise(item_vectors, residuals, mask)
 
         # Split the hypernetwork's output into a scale and a shift. The
         # scale is offset by one so that zero output means no change.
-        gamma_beta = self.hyper(h)
+        gamma_beta = self.hyper(torch.cat([h, state], dim=-1))
         gamma, beta = gamma_beta.chunk(2, dim=-1)
         gamma = 1.0 + gamma
 

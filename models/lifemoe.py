@@ -121,7 +121,9 @@ class LifeMoE(nn.Module):
                 vectors.append(expert(batch["attributes"]))
             elif name == "B":
                 support_vectors = self.item_table(support_items)
-                vectors.append(expert(support_vectors, res, mask))
+                vectors.append(
+                    expert(support_vectors, res, mask, batch["state"])
+                )
             else:
                 vectors.append(expert(support_items, res, mask))
 
