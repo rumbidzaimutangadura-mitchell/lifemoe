@@ -7,12 +7,14 @@ none of them is scored separately: the combination happens in lifemoe.py
 and one inner product per candidate item follows it.
 
     Expert A   attribute prior mean      reads the registration record
+    Expert B   neighbourhood prior       reads other users in the bank
     Expert C   evidence from ratings     reads this user's own ratings
-    Expert N   neighbourhood prior       reads other users in the bank
 
 The three read three different sources. That is what stops any one of
-them from substituting for another, which is the defect that made the
-earlier meta-learned few-shot expert redundant.
+them from substituting for another, which is the defect that made an
+earlier form of Expert B redundant: when B and C both read the target
+user's own ratings and both returned a vector, nothing in the data could
+distinguish them, and the combination collapsed to an arbitrary split.
 """
 
 import math
@@ -72,12 +74,123 @@ class ExpertA(nn.Module):
 
 
 # ----------------------------------------------------------------------
+# Expert B: the prior refined by similar users
+# ----------------------------------------------------------------------
+
+class ExpertB(nn.Module):
+    """
+    Neighbourhood prior.
+
+    The component that addresses the phase in which a few ratings exist
+    but are too sparse for a representation to be estimated from them
+    directly. It does not attempt to estimate one. It is the only expert
+    that reads data belonging to other people.
+
+    With three ratings Expert C has three data points to work with.
+    Expert B uses those same three ratings not as data but as a lookup
+    key: it finds users whose evidence points in the same direction and
+    borrows their well estimated vectors, each of which may rest on
+    hundreds of ratings. That information is not present in the target
+    user's own history, so no amount of capacity in Expert C could
+    reproduce it. This is what makes the expert non-substitutable, and it
+    is the property the earlier modulation-based version lacked.
+
+    The bank holds two things for every reference user:
+
+        key    the direction of their evidence vector, unit length
+        value  their estimated latent vector
+
+    Both are recomputed between epochs from the current item table and
+    held fixed within an epoch, so a training step does not back
+    propagate through the whole reference population.
+
+    The reference users are a held-out slice of the training split and
+    are never used as targets, so a user can never retrieve itself. That
+    separation is the guard against leakage and is enforced in train.py.
+    """
+
+    def __init__(self, d, n_neighbours=20, temperature=0.1):
+        super().__init__()
+        self.n_neighbours = int(n_neighbours)
+
+        # The softmax temperature over neighbour similarity, learned in
+        # log space so it stays positive. Small values concentrate the
+        # borrowed vector on the closest matches.
+        self.log_temperature = nn.Parameter(
+            torch.tensor(math.log(float(temperature)))
+        )
+
+        # The bank is not part of the model's learned state, so it is not
+        # written into checkpoints.
+        self.register_buffer("keys", torch.zeros(0, d), persistent=False)
+        self.register_buffer("values", torch.zeros(0, d), persistent=False)
+
+    @property
+    def ready(self):
+        return self.keys.shape[0] > 0
+
+    @torch.no_grad()
+    def set_bank(self, keys, values):
+        """Install a freshly computed reference bank."""
+        self.keys = F.normalize(keys.detach(), dim=-1).to(self.keys.device)
+        self.values = values.detach().to(self.values.device)
+
+    def forward(self, query, mask):
+        """
+        query  (B, d) the target user's information vector from Expert C
+        mask   (B, L) the support mask, used only to detect an empty history
+
+        Returns
+          z_b         (B, d) the borrowed vector
+          confidence  (B, 1) how much this borrowing should be trusted
+        """
+        batch, d = query.shape[0], query.shape[1]
+
+        if not self.ready:
+            zero = query.new_zeros(batch, d)
+            return zero, query.new_zeros(batch, 1)
+
+        # Cosine similarity. Matching in vector space rather than by
+        # shared item identifiers matters: two users who rated different
+        # but similar films still land near each other, and with three
+        # ratings exact overlap would almost never occur.
+        q = F.normalize(query, dim=-1)
+        similarity = q @ self.keys.t()                       # (B, N)
+
+        m = min(self.n_neighbours, self.keys.shape[0])
+        top, index = similarity.topk(m, dim=1)               # (B, m)
+
+        temperature = self.log_temperature.exp().clamp(min=1e-3)
+        weights = F.softmax(top / temperature, dim=1)        # (B, m)
+
+        neighbours = self.values[index]                      # (B, m, d)
+        z = (neighbours * weights.unsqueeze(-1)).sum(dim=1)  # (B, d)
+
+        # With no ratings there is no query, so nothing can be matched
+        # and the expert must contribute nothing. When there are ratings
+        # but the closest matches are poor, the average similarity is low
+        # and the borrowed vector is trusted correspondingly less.
+        has_history = (mask.sum(dim=1, keepdim=True) > 0).float()
+        confidence = top.mean(dim=1, keepdim=True).clamp(min=0.0) * has_history
+
+        return z * has_history, confidence
+
+
+# ----------------------------------------------------------------------
 # Expert C: the likelihood, from the user's own ratings
 # ----------------------------------------------------------------------
 
 class ExpertC(nn.Module):
     """
     Evidence from the user's own ratings.
+
+    Ordinary matrix factorisation stores a vector for each user, learned
+    during training. That fails twice here: a user who registers
+    afterwards has no vector at all, and a user who was present has one
+    frozen until the next training run, so it does not reflect the
+    ratings they add in the meantime. The asymmetric formulation drops
+    the stored user vector and builds the estimate from the items the
+    user has rated.
 
     This expert does not return a user vector. It returns the two
     quantities a Gaussian likelihood contributes to a posterior:
@@ -88,12 +201,15 @@ class ExpertC(nn.Module):
     where y_uj is the residual of rating j after the global mean, the
     user bias and the item bias have been removed, e_j is the item
     vector, and tau_j is the precision of that observation, that is, one
-    over its noise variance.
+    over its noise variance. An item rated above expectation is added,
+    one rated below is subtracted, and one rated as expected contributes
+    nothing. Dislike therefore carries information, which is what
+    explicit feedback provides and binary interaction data cannot.
 
     Returning sufficient statistics rather than a vector is what allows
     the combination in lifemoe.py to be derived rather than guessed. A
-    vector carries no information about how much it should be trusted;
-    an information and precision pair carries both.
+    vector carries no indication of how much it should be trusted; an
+    information and precision pair carries both.
 
     tau_j is a learned quantity, one scalar per item. It says how
     informative a rating of that item is as evidence about the person who
@@ -154,101 +270,3 @@ class ExpertC(nn.Module):
         precision = ((support_vectors ** 2) * tau.unsqueeze(-1)).sum(dim=1)
 
         return information, precision, tau
-
-
-# ----------------------------------------------------------------------
-# Expert N: the prior refined by similar users
-# ----------------------------------------------------------------------
-
-class ExpertN(nn.Module):
-    """
-    Neighbourhood prior.
-
-    This is the only expert that reads data belonging to other people.
-    With three ratings, Expert C has three data points to work with.
-    Expert N uses those same three ratings not as data but as a lookup
-    key: it finds users whose evidence points in the same direction and
-    borrows their well estimated vectors, each of which may rest on
-    hundreds of ratings. That information is not present in the target
-    user's own history, so no amount of capacity in Expert C could
-    reproduce it.
-
-    The bank holds two things for every reference user:
-
-        key    the direction of their evidence vector, unit length
-        value  their estimated latent vector
-
-    Both are recomputed between epochs from the current item table and
-    held fixed within an epoch, so a training step does not back
-    propagate through the whole reference population.
-
-    The reference users are a held-out slice of the training split and
-    are never used as targets, so a user can never retrieve itself. That
-    separation is the guard against leakage and is enforced in train.py.
-    """
-
-    def __init__(self, d, n_neighbours=20, temperature=0.1):
-        super().__init__()
-        self.n_neighbours = int(n_neighbours)
-
-        # The softmax temperature over neighbour similarity, learned in
-        # log space so it stays positive. Small values concentrate the
-        # borrowed vector on the closest matches.
-        self.log_temperature = nn.Parameter(
-            torch.tensor(math.log(float(temperature)))
-        )
-
-        # The bank is not part of the model's learned state, so it is not
-        # written into checkpoints.
-        self.register_buffer("keys", torch.zeros(0, d), persistent=False)
-        self.register_buffer("values", torch.zeros(0, d), persistent=False)
-
-    @property
-    def ready(self):
-        return self.keys.shape[0] > 0
-
-    @torch.no_grad()
-    def set_bank(self, keys, values):
-        """Install a freshly computed reference bank."""
-        self.keys = F.normalize(keys.detach(), dim=-1).to(self.keys.device)
-        self.values = values.detach().to(self.values.device)
-
-    def forward(self, query, mask):
-        """
-        query  (B, d) the target user's information vector from Expert C
-        mask   (B, L) the support mask, used only to detect an empty history
-
-        Returns
-          z_n         (B, d) the borrowed vector
-          confidence  (B, 1) how much this borrowing should be trusted
-        """
-        batch, d = query.shape[0], query.shape[1]
-
-        if not self.ready:
-            zero = query.new_zeros(batch, d)
-            return zero, query.new_zeros(batch, 1)
-
-        # Cosine similarity. Matching in vector space rather than by
-        # shared item identifiers matters: two users who rated different
-        # but similar films still land near each other, and with three
-        # ratings exact overlap would almost never occur.
-        q = F.normalize(query, dim=-1)
-        similarity = q @ self.keys.t()                       # (B, N)
-
-        m = min(self.n_neighbours, self.keys.shape[0])
-        top, index = similarity.topk(m, dim=1)               # (B, m)
-
-        temperature = self.log_temperature.exp().clamp(min=1e-3)
-        weights = F.softmax(top / temperature, dim=1)        # (B, m)
-
-        neighbours = self.values[index]                      # (B, m, d)
-        z = (neighbours * weights.unsqueeze(-1)).sum(dim=1)  # (B, d)
-
-        # With no ratings there is no query, so nothing can be matched
-        # and the expert must contribute nothing. When there are ratings
-        # but the closest matches are poor, the average similarity is low
-        # and the borrowed vector is trusted correspondingly less.
-        has_history = (mask.sum(dim=1, keepdim=True) > 0).float()
-        confidence = top.mean(dim=1, keepdim=True).clamp(min=0.0) * has_history
-
-        return z * has_history, confidence

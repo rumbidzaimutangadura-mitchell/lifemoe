@@ -8,7 +8,7 @@ itself rather than predicted from summary features.
 
 Ablations are selected from the command line:
 
-    --experts ACN            the full framework
+    --experts ABC            the full framework
     --experts AC             without the neighbourhood prior
     --experts A              attributes only
     --experts C              the user's own ratings only
@@ -39,13 +39,13 @@ from models.lifemoe import LifeMoE, loss_function
 RESULTS = Path("results")
 RESULTS.mkdir(exist_ok=True)
 
-SOURCES = ["attribute", "neighbour", "own ratings"]
+EXPERTS = ["A attributes", "B neighbours", "C own ratings"]
 
 
 def parse_args():
     p = argparse.ArgumentParser()
-    p.add_argument("--experts", default="ACN",
-                   help="which experts to use, e.g. ACN, AC, A, C")
+    p.add_argument("--experts", default="ABC",
+                   help="which experts to use, e.g. ABC, AC, A, C")
     p.add_argument("--epochs", type=int, default=60)
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--lr", type=float, default=1e-3)
@@ -64,7 +64,7 @@ def parse_args():
                         "out roughly balanced")
 
     p.add_argument("--neighbours", type=int, default=20,
-                   help="how many reference users Expert N averages")
+                   help="how many reference users Expert B averages")
     p.add_argument("--neighbour-temperature", type=float, default=0.1)
     p.add_argument("--bank-frac", type=float, default=0.25,
                    help="share of the training split reserved as the "
@@ -87,7 +87,7 @@ def parse_args():
 
 
 # ----------------------------------------------------------------------
-# The reference bank for Expert N
+# The reference bank for Expert B
 # ----------------------------------------------------------------------
 
 def build_bank(model, users, histories, item_index, attributes, user_row,
@@ -220,11 +220,11 @@ def evaluate(model, loader, device):
 
 
 def report(by_k, blend_by_k):
-    header = f"{'k':>5}  {'RMSE':>7}   " + "  ".join(f"{s:>11}" for s in SOURCES)
+    header = f"{'k':>5}  {'RMSE':>7}   " + "  ".join(f"{s:>13}" for s in EXPERTS)
     print(header)
     print("-" * len(header))
     for k in sorted(by_k):
-        shares = "  ".join(f"{w:>11.3f}" for w in blend_by_k[k])
+        shares = "  ".join(f"{w:>13.3f}" for w in blend_by_k[k])
         print(f"{k:>5}  {by_k[k]:>7.4f}   {shares}")
 
 
@@ -266,7 +266,7 @@ def main():
     order = rng.permutation(len(train_users))
     shuffled = [train_users[i] for i in order]
 
-    if "N" in experts:
+    if "B" in experts:
         n_bank = max(int(round(args.bank_frac * len(shuffled))), 1)
     else:
         n_bank = 0
@@ -360,12 +360,12 @@ def main():
     for epoch in range(1, args.epochs + 1):
         started = time.time()
 
-        if "N" in experts:
+        if "B" in experts:
             keys, values = build_bank(
                 model, bank_users, histories, item_index, attributes,
                 user_row, device, max_history=args.bank_max_history,
             )
-            model.expert_n.set_bank(keys, values)
+            model.expert_b.set_bank(keys, values)
 
         model.train()
         running, seen = 0.0, 0
@@ -412,12 +412,12 @@ def main():
     if best["state"] is not None:
         model.load_state_dict(best["state"], strict=False)
 
-    if "N" in experts:
+    if "B" in experts:
         keys, values = build_bank(
             model, bank_users, histories, item_index, attributes,
             user_row, device, max_history=args.bank_max_history,
         )
-        model.expert_n.set_bank(keys, values)
+        model.expert_b.set_bank(keys, values)
 
     test_rmse, by_k, blend_by_k = evaluate(model, loaders["test"], device)
 
@@ -444,7 +444,7 @@ def main():
         "test_rmse": test_rmse,
         "rmse_by_k": by_k,
         "blend_by_k": blend_by_k,
-        "blend_order": SOURCES,
+        "blend_order": EXPERTS,
     }
     out = RESULTS / f"{args.tag}.json"
     out.write_text(json.dumps(payload, indent=2))

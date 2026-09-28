@@ -19,7 +19,7 @@ posterior precision the estimate is available in closed form:
 The prior mean is itself a combination of two sources, which is what
 makes the model hierarchical:
 
-    m_u = ( pA * m_A + pN * z_N ) / ( pA + pN )
+    m_u = ( pA * m_A + pB * z_B ) / ( pA + pB )
 
 Three properties follow directly from the arithmetic rather than from
 training, and they are what the framework claims:
@@ -43,14 +43,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from models.experts import ExpertA, ExpertC, ExpertN, inverse_softplus
+from models.experts import ExpertA, ExpertB, ExpertC, inverse_softplus
 
 
 class LifeMoE(nn.Module):
 
     def __init__(self, n_items, n_attributes, item_vectors, mu,
                  hidden=256, dropout=0.1,
-                 use_experts=("A", "C", "N"),
+                 use_experts=("A", "B", "C"),
                  bias_shrinkage=5.0,
                  n_neighbours=20,
                  neighbour_temperature=0.1,
@@ -99,10 +99,10 @@ class LifeMoE(nn.Module):
 
         self.expert_a = (ExpertA(n_attributes, d, hidden, dropout)
                          if "A" in self.use_experts else None)
+        self.expert_b = (ExpertB(d, n_neighbours, neighbour_temperature)
+                         if "B" in self.use_experts else None)
         self.expert_c = (ExpertC(n_items, learn_noise=learn_noise)
                          if "C" in self.use_experts else None)
-        self.expert_n = (ExpertN(d, n_neighbours, neighbour_temperature)
-                         if "N" in self.use_experts else None)
 
         # The prior precision is initialised from the scale of the item
         # vectors so that the handover happens in a sensible range
@@ -124,9 +124,9 @@ class LifeMoE(nn.Module):
 
         self.raw_prior_precision = nn.Parameter(
             torch.full((d,), inverse_softplus(p0)))
-        self.raw_attribute_precision = nn.Parameter(
+        self.raw_a_precision = nn.Parameter(
             torch.full((d,), inverse_softplus(1.0)))
-        self.raw_neighbour_precision = nn.Parameter(
+        self.raw_b_precision = nn.Parameter(
             torch.full((d,), inverse_softplus(1.0)))
 
     # ------------------------------------------------------------------
@@ -203,11 +203,11 @@ class LifeMoE(nn.Module):
         Returns
           m   (B, d)
           pa  (B, d)
-          pn  (B, d)
+          pb  (B, d)
         """
         batch = information.shape[0]
 
-        pa = F.softplus(self.raw_attribute_precision).unsqueeze(0)
+        pa = F.softplus(self.raw_a_precision).unsqueeze(0)
         pa = pa.expand(batch, self.d)
 
         if self.expert_a is None:
@@ -215,15 +215,15 @@ class LifeMoE(nn.Module):
         else:
             m_a = self.expert_a(attributes)
 
-        if self.expert_n is None:
-            pn = information.new_zeros(batch, self.d)
-            return m_a, pa, pn
+        if self.expert_b is None:
+            pb = information.new_zeros(batch, self.d)
+            return m_a, pa, pb
 
-        z_n, confidence = self.expert_n(information, mask)
-        pn = F.softplus(self.raw_neighbour_precision).unsqueeze(0) * confidence
+        z_b, confidence = self.expert_b(information, mask)
+        pb = F.softplus(self.raw_b_precision).unsqueeze(0) * confidence
 
-        m = (pa * m_a + pn * z_n) / (pa + pn)
-        return m, pa, pn
+        m = (pa * m_a + pb * z_b) / (pa + pb)
+        return m, pa, pb
 
     # ------------------------------------------------------------------
     # Forward
@@ -236,7 +236,7 @@ class LifeMoE(nn.Module):
         Returns
           predictions  (B, Q) a rating for each target item
           weights      (B, 3) how the estimate was composed, in the order
-                       attribute, neighbour, own ratings. Diagnostic only;
+                       Expert A, Expert B, Expert C. Diagnostic only;
                        nothing in the model consumes it.
         """
         support_items = batch["support_items"]
@@ -246,7 +246,7 @@ class LifeMoE(nn.Module):
         bu, information, precision = self.evidence(
             support_items, support_ratings, mask)
 
-        m, pa, pn = self.prior(batch["attributes"], information, mask)
+        m, pa, pb = self.prior(batch["attributes"], information, mask)
 
         p0 = F.softplus(self.raw_prior_precision).unsqueeze(0)
 
@@ -261,21 +261,21 @@ class LifeMoE(nn.Module):
         z = (p0 * m + information) / (p0 + data_precision)
 
         predictions = self.score(z, bu, batch["query_items"])
-        weights = self.blend_weights(p0, data_precision, pa, pn)
+        weights = self.blend_weights(p0, data_precision, pa, pb)
         return predictions, weights
 
-    def blend_weights(self, p0, data_precision, pa, pn):
+    def blend_weights(self, p0, data_precision, pa, pb):
         """
         The share of the estimate contributed by each source.
 
         The three columns sum to one. The first two are the split of the
-        prior between attributes and neighbours; the third is the share
-        taken by the user's own ratings. Averaging over dimensions gives
-        one number per source per user, which is what the lifecycle
+        prior between Expert A and Expert B; the third is the share taken
+        by Expert C, the user's own ratings. Averaging over dimensions
+        gives one number per expert per user, which is what the lifecycle
         figure plots.
         """
         alpha = (p0 / (p0 + data_precision)).mean(dim=1)
-        frac_a = (pa / (pa + pn + 1e-8)).mean(dim=1)
+        frac_a = (pa / (pa + pb + 1e-8)).mean(dim=1)
         return torch.stack(
             [alpha * frac_a, alpha * (1.0 - frac_a), 1.0 - alpha], dim=1)
 
@@ -306,7 +306,7 @@ class LifeMoE(nn.Module):
         their estimated vector, computed from the attribute prior and
         their full history, which is what gets borrowed.
 
-        Expert N is deliberately not used here. A reference user's vector
+        Expert B is deliberately not used here. A reference user's vector
         must not depend on other reference users, or the bank would be
         defined in terms of itself.
         """
