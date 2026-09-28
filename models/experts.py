@@ -61,19 +61,18 @@ class ExpertB(nn.Module):
     The history is summarised, a hypernetwork turns that summary into a
     scale and a shift, and those modulate a shared transformation:
 
-        z_B = gamma * phi(h) + beta,   (gamma, beta) = g(h)
+        z_B = gamma * phi(h) + beta,   (gamma, beta) = g(h, s)
+
+    The lifecycle state is passed to the hypernetwork alongside the
+    summary, so the modulation can depend on how many ratings that summary
+    rests on. Without it the expert treats a summary of three ratings
+    exactly as it treats a summary of thirty, and cannot discount evidence
+    it has too little of.
 
     Only the scale and shift are user-specific, and both are produced in a
     forward pass, so no gradient computation is required when a user is
     served. This is what distinguishes amortised adaptation from the
     gradient-step meta-learning it replaces.
-
-    Expert B and Expert C read the same history. Expert C is a fixed
-    linear rule whose vector is unbiased but has high variance when few
-    terms contribute. Expert B is a learned non-linear function fitted on
-    short histories, so it can express a response a weighted sum cannot,
-    and can draw on regularities observed across users when the individual
-    signal is weak.
     """
 
     def __init__(self, d, hidden=256, dropout=0.1, n_state=4):
@@ -87,8 +86,9 @@ class ExpertB(nn.Module):
             nn.Linear(hidden, d),
         )
 
-        # The hypernetwork. It produces two vectors of length d, packed
-        # into one output of length 2d and split afterwards.
+        # The hypernetwork. It reads the history summary together with the
+        # lifecycle state and produces two vectors of length d, packed into
+        # one output of length 2d and split afterwards.
         self.hyper = nn.Sequential(
             nn.Linear(d + n_state, hidden),
             nn.ReLU(),
@@ -122,15 +122,7 @@ class ExpertB(nn.Module):
         return total / count
 
     def forward(self, item_vectors, residuals, mask, state):
-        """
-        Returns (B, d).
-
-        The state is passed to the hypernetwork alongside the history
-        summary, so the modulation can depend on how many ratings that
-        summary rests on. Without it the expert treats a summary of three
-        ratings exactly as it treats a summary of thirty, and cannot
-        discount evidence it has too little of.
-        """
+        """Returns (B, d)."""
         h = self.summarise(item_vectors, residuals, mask)
 
         # Split the hypernetwork's output into a scale and a shift. The
@@ -171,12 +163,27 @@ class ExpertC(nn.Module):
     The factors x_j are a separate table from the item vectors E used for
     scoring. One describes what an item is like; the other describes what
     rating it says about the person who rated it.
+
+    The factor dimension is independent of the item table's. The encoder
+    produces 384-dimensional item vectors, but asymmetric factorisation on
+    MovieLens conventionally uses far fewer factors, and 384 may be more
+    capacity than the training data supports. When a smaller number is
+    given, a projection maps the factor space up to the item space so the
+    output stays comparable with the other experts.
     """
 
-    def __init__(self, n_items, d):
+    def __init__(self, n_items, d, n_factors=None):
         super().__init__()
-        self.item_factors = nn.Embedding(n_items, d)
+
+        n_factors = d if n_factors is None else n_factors
+
+        self.item_factors = nn.Embedding(n_items, n_factors)
         nn.init.normal_(self.item_factors.weight, std=0.01)
+
+        if n_factors == d:
+            self.project = nn.Identity()
+        else:
+            self.project = nn.Linear(n_factors, d, bias=False)
 
     def forward(self, support_items, residuals, mask):
         """
@@ -186,13 +193,14 @@ class ExpertC(nn.Module):
 
         Returns (B, d).
         """
-        factors = self.item_factors(support_items)            # (B, L, d)
+        factors = self.item_factors(support_items)      # (B, L, n_factors)
         weighted = factors * (residuals * mask).unsqueeze(-1)
-        z = weighted.sum(dim=1)                               # (B, d)
+        z = weighted.sum(dim=1)                         # (B, n_factors)
 
         # Dividing by the square root of the history length lets the
         # vector grow with more evidence without growing without limit.
         k = mask.sum(dim=1, keepdim=True)
         z = z / k.clamp(min=1.0).sqrt()
+        z = z * (k > 0).float()
 
-        return z * (k > 0).float()
+        return self.project(z)                          # (B, d)

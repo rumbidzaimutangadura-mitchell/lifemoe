@@ -25,12 +25,22 @@ class LifeMoE(nn.Module):
 
     def __init__(self, n_items, n_attributes, item_vectors, mu,
                  hidden=256, gate_hidden=32, temperature=1.0,
-                 dropout=0.1, use_experts=("A", "B", "C")):
+                 dropout=0.1, use_experts=("A", "B", "C"),
+                 n_factors=None, bias_shrinkage=5.0):
+        """
+        n_factors       Expert C's factor dimension. None matches the item
+                        vector dimension; a smaller value adds a projection
+                        up to the item space.
+        bias_shrinkage  the lambda in the user-bias estimate. Larger values
+                        pull the estimate harder towards zero when few
+                        ratings support it.
+        """
         super().__init__()
 
         d = item_vectors.shape[1]
         self.use_experts = tuple(use_experts)
         self.n_experts = len(self.use_experts)
+        self.bias_shrinkage = float(bias_shrinkage)
 
         # The item table every expert is scored against. Initialised from
         # the sentence encoder so a film has a sensible position before
@@ -53,7 +63,7 @@ class LifeMoE(nn.Module):
         if "B" in self.use_experts:
             experts["B"] = ExpertB(d, hidden, dropout)
         if "C" in self.use_experts:
-            experts["C"] = ExpertC(n_items, d)
+            experts["C"] = ExpertC(n_items, d, n_factors=n_factors)
         self.experts = nn.ModuleDict(experts)
 
         self.gate = Gate(
@@ -76,11 +86,17 @@ class LifeMoE(nn.Module):
         support: the average amount by which their ratings exceed what the
         global mean and the item biases predict. With no ratings the
         estimate is zero and the prediction falls back to mu + b_i.
+
+        The divisor is k + lambda rather than k, which pulls the estimate
+        towards zero when few ratings support it. This is the standard
+        treatment for a mean estimated from little data: with one rating
+        the estimate is a sixth of its raw value at lambda = 5, and with
+        fifty it is barely changed.
         """
         item_b = self.item_bias(support_items).squeeze(-1)
         residual = (support_ratings - self.mu - item_b) * mask
         k = mask.sum(dim=1, keepdim=True)
-        return residual.sum(dim=1, keepdim=True) / k.clamp(min=1.0)
+        return residual.sum(dim=1, keepdim=True) / (k + self.bias_shrinkage)
 
     def residuals(self, support_items, support_ratings, mask, bu):
         """
