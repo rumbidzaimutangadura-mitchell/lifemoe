@@ -1,16 +1,19 @@
 """
-Training LifeMoE.
+Training and evaluation for LifeMoE.
 
-One set of parameters serves every phase of the lifecycle, so training
-presents users at every phase. A truncation length is drawn for each
-example, the history is cut there, and targets are taken from the ratings
-that follow, so no rating is predicted from a history that already
-contains it.
+Nothing in data/ changes. The lifecycle state vector is still built and
+still travels in the batch; the model no longer reads it, because the
+handover between prior and evidence is now derived from the evidence
+itself rather than predicted from summary features.
 
-Run an ablation by passing a shorter expert set:
+Ablations are selected from the command line:
 
-    python train.py --experts AC      two experts, no few-shot component
-    python train.py --experts C       asymmetric factorisation alone
+    --experts ACN            the full framework
+    --experts AC             without the neighbourhood prior
+    --experts A              attributes only
+    --experts C              the user's own ratings only
+    --fixed-noise            every rating equally informative
+    --combine count          the handover depends only on how many
 """
 
 import argparse
@@ -36,28 +39,131 @@ from models.lifemoe import LifeMoE, loss_function
 RESULTS = Path("results")
 RESULTS.mkdir(exist_ok=True)
 
+SOURCES = ["attribute", "neighbour", "own ratings"]
+
 
 def parse_args():
     p = argparse.ArgumentParser()
-    p.add_argument("--experts", default="ABC",
-                   help="which experts to use, e.g. ABC, AC, C")
-    p.add_argument("--epochs", type=int, default=80)
+    p.add_argument("--experts", default="ACN",
+                   help="which experts to use, e.g. ACN, AC, A, C")
+    p.add_argument("--epochs", type=int, default=60)
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--weight-decay", type=float, default=1e-4)
-    p.add_argument("--temperature", type=float, default=1.0)
-    p.add_argument("--entropy", type=float, default=0.05,
-                   help="starting entropy coefficient")
-    p.add_argument("--entropy-epochs", type=int, default=10,
-                   help="epochs over which it is annealed to zero")
+    p.add_argument("--dropout", type=float, default=0.1)
     p.add_argument("--mode", default="pairs", choices=["pairs", "sample"])
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--patience", type=int, default=10,
+                   help="stop when validation has not improved for this "
+                        "many epochs")
+
+    p.add_argument("--bias-shrinkage", type=float, default=5.0,
+                   help="lambda in the user-bias estimate")
+    p.add_argument("--crossover", type=float, default=5.0,
+                   help="history length at which prior and evidence start "
+                        "out roughly balanced")
+
+    p.add_argument("--neighbours", type=int, default=20,
+                   help="how many reference users Expert N averages")
+    p.add_argument("--neighbour-temperature", type=float, default=0.1)
+    p.add_argument("--bank-frac", type=float, default=0.25,
+                   help="share of the training split reserved as the "
+                        "reference bank; these users are never targets")
+    p.add_argument("--bank-max-history", type=int, default=200)
+
+    p.add_argument("--fixed-noise", action="store_true",
+                   help="hold every rating precision at one instead of "
+                        "learning one per item")
+    p.add_argument("--combine", default="posterior",
+                   choices=["posterior", "count"],
+                   help="'count' replaces the derived precision with the "
+                        "number of ratings")
+
     p.add_argument("--max-train-k", type=int, default=None,
                    help="train only on truncations up to this length; "
                         "evaluation always uses the full set")
     p.add_argument("--tag", default="lifemoe")
     return p.parse_args()
 
+
+# ----------------------------------------------------------------------
+# The reference bank for Expert N
+# ----------------------------------------------------------------------
+
+def build_bank(model, users, histories, item_index, attributes, user_row,
+               device, max_history=200, chunk=256):
+    """
+    Encode the reference users.
+
+    Called once per epoch, because the vectors depend on the item table
+    and that table is still being trained. Within an epoch the bank is
+    held fixed, so a training step does not back propagate through the
+    whole reference population.
+
+    These users come from a slice of the training split that is never
+    used as a target, so no user can ever retrieve itself. That is the
+    guard against leakage and it is enforced here rather than left to a
+    filter inside the model.
+    """
+    was_training = model.training
+    model.eval()
+
+    keys, values = [], []
+
+    for start in range(0, len(users), chunk):
+        block = users[start:start + chunk]
+
+        rows, rates = [], []
+        for user in block:
+            history = histories[user]
+            items, scores = [], []
+            for item_id, rating in zip(history["item_id"].tolist(),
+                                       history["rating"].tolist()):
+                if item_id in item_index:
+                    items.append(item_index[item_id])
+                    scores.append(rating)
+                if len(items) >= max_history:
+                    break
+            rows.append(items)
+            rates.append(scores)
+
+        length = max(1, max(len(r) for r in rows))
+
+        support_items = torch.zeros(len(block), length, dtype=torch.long)
+        support_ratings = torch.zeros(len(block), length)
+        mask = torch.zeros(len(block), length)
+
+        for i, (items, scores) in enumerate(zip(rows, rates)):
+            n = len(items)
+            if n == 0:
+                continue
+            support_items[i, :n] = torch.tensor(items, dtype=torch.long)
+            support_ratings[i, :n] = torch.tensor(scores, dtype=torch.float32)
+            mask[i, :n] = 1.0
+
+        block_attributes = torch.tensor(
+            np.stack([attributes[user_row[u]] for u in block]),
+            dtype=torch.float32,
+        )
+
+        key, value = model.encode_bank(
+            support_items.to(device),
+            support_ratings.to(device),
+            mask.to(device),
+            block_attributes.to(device),
+        )
+        keys.append(key.detach())
+        values.append(value.detach())
+
+    if was_training:
+        model.train()
+
+    return torch.cat(keys), torch.cat(values)
+
+
+# ----------------------------------------------------------------------
+# Evaluation
+# ----------------------------------------------------------------------
 
 def evaluate(model, loader, device):
     """
@@ -70,8 +176,7 @@ def evaluate(model, loader, device):
     """
     model.eval()
 
-    total_error = 0.0
-    total_count = 0.0
+    total_error, total_count = 0.0, 0.0
     by_k_error, by_k_count = {}, {}
     by_k_weights, by_k_n = {}, {}
 
@@ -107,13 +212,23 @@ def evaluate(model, loader, device):
         k: (by_k_error[k] / max(by_k_count[k], 1)) ** 0.5
         for k in sorted(by_k_error)
     }
-    gate_by_k = {
+    blend_by_k = {
         k: (by_k_weights[k] / by_k_n[k]).tolist()
         for k in sorted(by_k_weights)
     }
+    return rmse, by_k, blend_by_k
 
-    return rmse, by_k, gate_by_k
 
+def report(by_k, blend_by_k):
+    header = f"{'k':>5}  {'RMSE':>7}   " + "  ".join(f"{s:>11}" for s in SOURCES)
+    print(header)
+    print("-" * len(header))
+    for k in sorted(by_k):
+        shares = "  ".join(f"{w:>11.3f}" for w in blend_by_k[k])
+        print(f"{k:>5}  {by_k[k]:>7.4f}   {shares}")
+
+
+# ----------------------------------------------------------------------
 
 def main():
     args = parse_args()
@@ -123,7 +238,9 @@ def main():
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     experts = tuple(args.experts)
-    print(f"device: {device}   experts: {''.join(experts)}\n")
+    print(f"device: {device}   experts: {''.join(experts)}   "
+          f"combine: {args.combine}   "
+          f"noise: {'fixed' if args.fixed_noise else 'learned'}\n")
 
     # --- data ---------------------------------------------------------
     print("preparing data")
@@ -141,10 +258,37 @@ def main():
     print(f"  global mean rating: {mu:.4f}")
     print(f"  attribute dimensions: {attributes.shape[1]}")
 
+    # The reference bank is carved out of the training split before
+    # anything else, so a bank user is never seen as a target. Without
+    # this a user would match itself, copy its own fully observed vector,
+    # and report an accuracy that vanishes on the test split.
+    rng = np.random.default_rng(args.seed)
+    order = rng.permutation(len(train_users))
+    shuffled = [train_users[i] for i in order]
+
+    if "N" in experts:
+        n_bank = max(int(round(args.bank_frac * len(shuffled))), 1)
+    else:
+        n_bank = 0
+
+    bank_users = shuffled[:n_bank]
+    fit_users = shuffled[n_bank:]
+
+    print(f"  training users: {len(fit_users)}")
+    print(f"  bank users:     {len(bank_users)}")
+    print(f"  val users:      {len(val_users)}")
+    print(f"  test users:     {len(test_users)}")
+
+    assert not (set(bank_users) & set(fit_users))
+    assert not (set(bank_users) & set(val_users))
+    assert not (set(bank_users) & set(test_users))
+
     # The scaler is fitted on training states only. Fitting it on every
-    # user would let the test split influence the model's inputs.
+    # user would let the test split influence the model's inputs. It is
+    # retained because data/dataset.py still builds the state vector,
+    # even though the model no longer reads it.
     states = []
-    for user in train_users[:1000]:
+    for user in fit_users[:1000]:
         history = histories[user]
         for k in K_VALUES:
             result = truncate(history, k)
@@ -157,9 +301,6 @@ def main():
     scaler = StateScaler().fit(states)
     scaler.save(RESULTS / f"{args.tag}_scaler.npz")
 
-        # Training may be restricted to a range of truncation lengths so that
-    # an expert is fitted where it is meant to operate. Validation and
-    # test always use the full set, so the comparison is unaffected.
     if args.max_train_k is None:
         train_k = None
     else:
@@ -173,11 +314,11 @@ def main():
             mode=mode, seed=args.seed, k_values=k_values,
         )
 
-    train_set = make(train_users, True, args.mode, k_values=train_k)
+    train_set = make(fit_users, True, args.mode, k_values=train_k)
     val_set = make(val_users, False, "pairs")
     test_set = make(test_users, False, "pairs")
 
-    print(f"  train examples: {len(train_set)}")
+    print(f"\n  train examples: {len(train_set)}")
     print(f"  val examples:   {len(val_set)}")
     print(f"  test examples:  {len(test_set)}\n")
 
@@ -196,103 +337,118 @@ def main():
         n_attributes=attributes.shape[1],
         item_vectors=item_vectors,
         mu=mu,
-        temperature=args.temperature,
+        dropout=args.dropout,
         use_experts=experts,
+        bias_shrinkage=args.bias_shrinkage,
+        n_neighbours=args.neighbours,
+        neighbour_temperature=args.neighbour_temperature,
+        learn_noise=not args.fixed_noise,
+        combine=args.combine,
+        crossover=args.crossover,
     ).to(device)
 
-    n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"model: {n_params:,} trainable parameters\n")
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"trainable parameters: {trainable:,}\n")
 
-    optimiser = torch.optim.Adam(
-        model.parameters(), lr=args.lr, weight_decay=args.weight_decay
-    )
+    optimiser = torch.optim.Adam(model.parameters(), lr=args.lr,
+                                 weight_decay=args.weight_decay)
 
     # --- training -----------------------------------------------------
-    best_val = float("inf")
-    best_state = None
-    history_log = []
+    best = {"val": float("inf"), "epoch": -1, "state": None}
+    since_improvement = 0
 
     for epoch in range(1, args.epochs + 1):
-        model.train()
         started = time.time()
 
-        # The entropy reward is annealed to zero once every expert has had
-        # a chance to become useful, after which the gate is free to
-        # specialise.
-        if epoch <= args.entropy_epochs:
-            coefficient = args.entropy * (
-                1.0 - (epoch - 1) / max(args.entropy_epochs, 1)
+        if "N" in experts:
+            keys, values = build_bank(
+                model, bank_users, histories, item_index, attributes,
+                user_row, device, max_history=args.bank_max_history,
             )
-        else:
-            coefficient = 0.0
+            model.expert_n.set_bank(keys, values)
 
-        running_mse = 0.0
-        n_batches = 0
+        model.train()
+        running, seen = 0.0, 0
 
         for batch in loaders["train"]:
             batch = {k: v.to(device) for k, v in batch.items()}
 
             predictions, weights = model(batch)
             total, mse = loss_function(
-                predictions, batch["query_ratings"], batch["query_mask"],
-                weights, entropy_coefficient=coefficient,
-            )
+                predictions, batch["query_ratings"], batch["query_mask"])
 
             optimiser.zero_grad()
             total.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             optimiser.step()
 
-            running_mse += mse.item()
-            n_batches += 1
+            running += mse.item() * batch["query_mask"].sum().item()
+            seen += batch["query_mask"].sum().item()
 
-        train_rmse = (running_mse / n_batches) ** 0.5
+        train_rmse = (running / max(seen, 1)) ** 0.5
         val_rmse, _, _ = evaluate(model, loaders["val"], device)
-        elapsed = time.time() - started
 
-        marker = ""
-        if val_rmse < best_val:
-            best_val = val_rmse
-            best_state = {
-                k: v.detach().cpu().clone()
-                for k, v in model.state_dict().items()
+        flag = ""
+        if val_rmse < best["val"] - 1e-5:
+            best = {
+                "val": val_rmse,
+                "epoch": epoch,
+                "state": {k: v.detach().cpu().clone()
+                          for k, v in model.state_dict().items()},
             }
-            marker = "  *"
+            since_improvement = 0
+            flag = "  *"
+        else:
+            since_improvement += 1
 
-        print(f"epoch {epoch:>3}  train {train_rmse:.4f}  "
-              f"val {val_rmse:.4f}  ent {coefficient:.3f}  "
-              f"({elapsed:.0f}s){marker}")
+        print(f"epoch {epoch:>3}   train {train_rmse:.4f}   "
+              f"val {val_rmse:.4f}   {time.time() - started:5.1f}s{flag}")
 
-        history_log.append({
-            "epoch": epoch,
-            "train_rmse": train_rmse,
-            "val_rmse": val_rmse,
-            "entropy_coefficient": coefficient,
-        })
+        if since_improvement >= args.patience:
+            print(f"\nno improvement for {args.patience} epochs, stopping")
+            break
 
-    # --- results ------------------------------------------------------
-    print("\nrestoring the best epoch by validation error")
-    model.load_state_dict(best_state)
+    # --- test ---------------------------------------------------------
+    if best["state"] is not None:
+        model.load_state_dict(best["state"], strict=False)
 
-    test_rmse, by_k, gate_by_k = evaluate(model, loaders["test"], device)
+    if "N" in experts:
+        keys, values = build_bank(
+            model, bank_users, histories, item_index, attributes,
+            user_row, device, max_history=args.bank_max_history,
+        )
+        model.expert_n.set_bank(keys, values)
 
-    print(f"\ntest RMSE: {test_rmse:.4f}\n")
-    print(f"{'k':>4}  {'RMSE':>7}   gate weights ({''.join(experts)})")
-    for k in sorted(by_k):
-        weights = "  ".join(f"{w:.3f}" for w in gate_by_k[k])
-        print(f"{k:>4}  {by_k[k]:>7.4f}   {weights}")
+    test_rmse, by_k, blend_by_k = evaluate(model, loaders["test"], device)
 
-    torch.save(best_state, RESULTS / f"{args.tag}.pt")
-    with open(RESULTS / f"{args.tag}.json", "w") as f:
-        json.dump({
-            "config": vars(args),
-            "test_rmse": test_rmse,
-            "rmse_by_k": by_k,
-            "gate_by_k": gate_by_k,
-            "history": history_log,
-            "n_parameters": n_params,
-        }, f, indent=2)
+    print(f"\nbest epoch {best['epoch']}   val {best['val']:.4f}   "
+          f"test {test_rmse:.4f}\n")
+    report(by_k, blend_by_k)
 
-    print(f"\nsaved to {RESULTS / args.tag}.pt and .json")
+    floor = by_k.get(0)
+    if floor is not None:
+        above = [k for k, v in by_k.items() if k > 0 and v > floor + 1e-4]
+        if above:
+            print(f"\nwarning: worse than the zero-rating floor at k = "
+                  f"{above}. The estimate is taking more from the "
+                  f"evidence than the evidence is worth.")
+        else:
+            print("\nno truncation is worse than the zero-rating floor.")
+
+    payload = {
+        "config": vars(args),
+        "n_train_users": len(fit_users),
+        "n_bank_users": len(bank_users),
+        "best_epoch": best["epoch"],
+        "val_rmse": best["val"],
+        "test_rmse": test_rmse,
+        "rmse_by_k": by_k,
+        "blend_by_k": blend_by_k,
+        "blend_order": SOURCES,
+    }
+    out = RESULTS / f"{args.tag}.json"
+    out.write_text(json.dumps(payload, indent=2))
+    print(f"\nwritten to {out}")
 
 
 if __name__ == "__main__":
