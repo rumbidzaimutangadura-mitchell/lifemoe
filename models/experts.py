@@ -68,6 +68,13 @@ class ExpertA(nn.Module):
             nn.Linear(hidden, d),
         )
 
+        # The output layer starts at zero, so an untrained model predicts
+        # the bias baseline rather than a random point in the item space.
+        # Without this the first epochs are spent undoing an arbitrary
+        # displacement, which on a 384-dimensional table is large.
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
     def forward(self, attributes):
         """attributes: (B, n_attributes) -> (B, d)"""
         return self.net(attributes)

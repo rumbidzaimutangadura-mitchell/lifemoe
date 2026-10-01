@@ -13,7 +13,7 @@ Ablations are selected from the command line:
     --experts A              attributes only
     --experts C              the user's own ratings only
     --fixed-noise            every rating equally informative
-    --combine count          the handover depends only on how many
+    --combine isotropic      handover depends only on how many
 """
 
 import argparse
@@ -75,9 +75,10 @@ def parse_args():
                    help="hold every rating precision at one instead of "
                         "learning one per item")
     p.add_argument("--combine", default="posterior",
-                   choices=["posterior", "count"],
-                   help="'count' replaces the derived precision with the "
-                        "number of ratings")
+                   choices=["posterior", "isotropic"],
+                   help="'isotropic' assumes every item vector is "
+                        "orthogonal and of equal length, so the handover "
+                        "depends only on how many ratings there are")
 
     p.add_argument("--max-train-k", type=int, default=None,
                    help="train only on truncations up to this length; "
@@ -89,6 +90,29 @@ def parse_args():
 # ----------------------------------------------------------------------
 # The reference bank for Expert B
 # ----------------------------------------------------------------------
+
+ITEM_COLUMNS = ("item_id", "movie_id", "movieId", "itemId", "item", "movie")
+RATING_COLUMNS = ("rating", "ratings", "score", "value")
+
+
+def find_columns(history):
+    """
+    Work out what the history frame calls its item and rating columns.
+
+    data/splits.py is not modified by this work, so the column names are
+    whatever it already produces. Guessing one name and failing at the
+    first epoch is worse than looking.
+    """
+    item = next((c for c in ITEM_COLUMNS if c in history.columns), None)
+    rating = next((c for c in RATING_COLUMNS if c in history.columns), None)
+    if item is None or rating is None:
+        raise KeyError(
+            "could not identify the item and rating columns of a history "
+            f"frame. Columns present: {list(history.columns)}. Add the "
+            "correct names to ITEM_COLUMNS and RATING_COLUMNS in train.py."
+        )
+    return item, rating
+
 
 def build_bank(model, users, histories, item_index, attributes, user_row,
                device, max_history=200, chunk=256):
@@ -108,6 +132,15 @@ def build_bank(model, users, histories, item_index, attributes, user_row,
     was_training = model.training
     model.eval()
 
+    item_column, rating_column = find_columns(histories[users[0]])
+
+    # A lookup array rather than a dictionary probe per rating, so the
+    # whole bank is rebuilt in a second or two rather than a minute.
+    highest = max(item_index)
+    lookup = np.full(highest + 1, -1, dtype=np.int64)
+    for identifier, row in item_index.items():
+        lookup[identifier] = row
+
     keys, values = [], []
 
     for start in range(0, len(users), chunk):
@@ -116,16 +149,15 @@ def build_bank(model, users, histories, item_index, attributes, user_row,
         rows, rates = [], []
         for user in block:
             history = histories[user]
-            items, scores = [], []
-            for item_id, rating in zip(history["item_id"].tolist(),
-                                       history["rating"].tolist()):
-                if item_id in item_index:
-                    items.append(item_index[item_id])
-                    scores.append(rating)
-                if len(items) >= max_history:
-                    break
-            rows.append(items)
-            rates.append(scores)
+            identifiers = history[item_column].to_numpy()[:max_history]
+            scores = history[rating_column].to_numpy()[:max_history]
+
+            inside = (identifiers >= 0) & (identifiers <= highest)
+            mapped = np.where(inside, lookup[np.clip(identifiers, 0, highest)], -1)
+            keep = mapped >= 0
+
+            rows.append(mapped[keep])
+            rates.append(scores[keep])
 
         length = max(1, max(len(r) for r in rows))
 
@@ -137,8 +169,9 @@ def build_bank(model, users, histories, item_index, attributes, user_row,
             n = len(items)
             if n == 0:
                 continue
-            support_items[i, :n] = torch.tensor(items, dtype=torch.long)
-            support_ratings[i, :n] = torch.tensor(scores, dtype=torch.float32)
+            support_items[i, :n] = torch.as_tensor(items, dtype=torch.long)
+            support_ratings[i, :n] = torch.as_tensor(
+                np.asarray(scores, dtype="float32"))
             mask[i, :n] = 1.0
 
         block_attributes = torch.tensor(
@@ -350,8 +383,31 @@ def main():
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"trainable parameters: {trainable:,}\n")
 
-    optimiser = torch.optim.Adam(model.parameters(), lr=args.lr,
-                                 weight_decay=args.weight_decay)
+    # Weight decay belongs on the weight matrices, not on the precisions.
+    # Those parameters carry a scale that means something: decaying the
+    # prior precision towards softplus(0) would silently set the pace of
+    # the handover, and decaying the per-item precisions would erase the
+    # very distinction Expert C is meant to learn. Biases are excluded
+    # for the same reason.
+    no_decay_names = (
+        "raw_prior_precision", "raw_a_precision", "raw_b_precision",
+        "item_log_precision", "log_temperature", "item_bias",
+    )
+    decayed, plain = [], []
+    for name, parameter in model.named_parameters():
+        if not parameter.requires_grad:
+            continue
+        if any(marker in name for marker in no_decay_names) \
+                or name.endswith(".bias"):
+            plain.append(parameter)
+        else:
+            decayed.append(parameter)
+
+    optimiser = torch.optim.Adam(
+        [{"params": decayed, "weight_decay": args.weight_decay},
+         {"params": plain, "weight_decay": 0.0}],
+        lr=args.lr,
+    )
 
     # --- training -----------------------------------------------------
     best = {"val": float("inf"), "epoch": -1, "state": None}

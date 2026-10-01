@@ -6,27 +6,41 @@ than learned as a separate network.
 
 The model assumed is:
 
-    prior        z_u  ~  Normal( m_u , diag(p0)^-1 )
+    prior        z_u  ~  Normal( m_u , P0^-1 )
     likelihood   y_uj =  z_u . e_j  +  noise,   noise ~ Normal(0, 1/tau_j)
 
 with y_uj the residual of rating j after the global mean, the user bias
-and the item bias have been removed. Under a diagonal treatment of the
-posterior precision the estimate is available in closed form:
+and the item bias have been removed. The posterior mean is available in
+closed form:
 
-    z_u = ( p0 * m_u + sum_j tau_j y_uj e_j )
-          / ( p0 + sum_j tau_j e_j^2 )
+    Lambda_u = P0 + sum_j tau_j e_j e_j^T
+    z_u      = Lambda_u^-1 ( P0 m_u + sum_j tau_j y_uj e_j )
+
+This is computed exactly, not approximately. Inverting a 384 by 384
+matrix per user would be prohibitive, but the number of ratings is small,
+so the Woodbury identity turns it into a solve of size k by k, where k is
+the length of the support. The cost is O(k^2 d + k^3) per user, constant
+in the number of users, with no stored per-user parameters.
+
+An earlier version treated Lambda_u as diagonal. That is wrong at this
+dimensionality: it makes every one of the 384 coordinates account for the
+whole residual independently, and the inner product used for scoring then
+sums all of them, so a single rating is over-explained by a factor of
+order d. Training responded by suppressing the evidence path entirely,
+and accuracy fell as histories grew. The off-diagonal terms are what
+couple the coordinates, and they cannot be dropped.
 
 The prior mean is itself a combination of two sources, which is what
 makes the model hierarchical:
 
     m_u = ( pA * m_A + pB * z_B ) / ( pA + pB )
 
-Three properties follow directly from the arithmetic rather than from
-training, and they are what the framework claims:
+Three properties follow from the arithmetic rather than from training,
+and they are what the framework claims:
 
-  1  With no ratings both sums are empty, so z_u = m_u exactly. Zero-shot
+  1  With no ratings the sum is empty, so z_u = m_u exactly. Zero-shot
      behaviour is guaranteed by construction.
-  2  Every term added to the denominator is non-negative, so posterior
+  2  Every term added to Lambda_u is positive semidefinite, so posterior
      precision never decreases when evidence arrives. Adaptation is
      monotone and continuous, with no discrete switch between regimes.
   3  As the number of ratings grows the prior term becomes negligible and
@@ -35,8 +49,8 @@ training, and they are what the framework claims:
 
 Because the experts are combined before scoring rather than after, the
 framework performs one inner product per candidate item however many
-experts are active. It is a mixture, not an ensemble of separately
-scored models.
+experts are active. It is a mixture, not an ensemble of separately scored
+models.
 """
 
 import torch
@@ -58,19 +72,20 @@ class LifeMoE(nn.Module):
                  combine="posterior",
                  crossover=5.0):
         """
-        use_experts     which of A, C and N are active
+        use_experts     which of A, B and C are active
         bias_shrinkage  the lambda in the user-bias estimate; larger values
                         pull it harder towards zero when few ratings
                         support it
         learn_noise     whether Expert C fits a precision per item, or
                         holds every precision at one
-        combine         "posterior" uses the derived precision; "count"
-                        replaces it with the number of ratings, which is
-                        the fixed-rule ablation
-        crossover       the history length at which prior and evidence are
-                        intended to carry roughly equal weight at the
-                        start of training; used only to initialise the
-                        prior precision at a sensible scale
+        combine         "posterior" solves the exact posterior;
+                        "isotropic" uses the count-based approximation
+                        that assumes every item vector is orthogonal and
+                        of equal length, which is the fixed-rule ablation
+        crossover       sets the initial prior precision relative to the
+                        information a single rating carries. At the
+                        default, one rating moves the estimate about a
+                        sixth of the way along its own direction.
         """
         super().__init__()
 
@@ -104,24 +119,16 @@ class LifeMoE(nn.Module):
         self.expert_c = (ExpertC(n_items, learn_noise=learn_noise)
                          if "C" in self.use_experts else None)
 
-        # The prior precision is initialised from the scale of the item
-        # vectors so that the handover happens in a sensible range
-        # whatever that scale turns out to be. One rating contributes
-        # roughly mean(e^2) to the denominator per dimension, so setting
-        # the prior precision to crossover times that puts the halfway
-        # point near crossover ratings. Training is free to move it.
-        mean_square = float((item_vectors ** 2).mean())
-        p0 = max(crossover * mean_square, 1e-4)
+        # A single rating contributes tau * ||e||^2 of precision along its
+        # own direction. Setting the prior precision to a multiple of the
+        # mean squared norm therefore fixes how far one rating is allowed
+        # to move the estimate, whatever scale the encoder happens to
+        # produce. Training is free to move it afterwards.
+        norm_square = float((item_vectors ** 2).sum(dim=1).mean())
+        self.register_buffer("norm_square",
+                             torch.tensor(max(norm_square, 1e-8)))
 
-        # Kept so that the count-based ablation can be placed on the same
-        # scale as the derived precision. One rating contributes about
-        # mean_square per dimension, so a bare count would otherwise make
-        # the prior look far weaker than it does in the full model and
-        # the comparison would be measuring the scale rather than the
-        # mechanism.
-        self.register_buffer("mean_square",
-                             torch.tensor(max(mean_square, 1e-8)))
-
+        p0 = max(crossover * norm_square, 1e-6)
         self.raw_prior_precision = nn.Parameter(
             torch.full((d,), inverse_softplus(p0)))
         self.raw_a_precision = nn.Parameter(
@@ -167,33 +174,12 @@ class LifeMoE(nn.Module):
         return (support_ratings - self.mu - bu - item_b) * mask
 
     # ------------------------------------------------------------------
-    # The two halves of the estimate
+    # The prior
     # ------------------------------------------------------------------
-
-    def evidence(self, support_items, support_ratings, mask):
-        """
-        The likelihood contribution from the user's own ratings.
-
-        Returns
-          bu           (B, 1) the shrunk user bias
-          information  (B, d)
-          precision    (B, d)
-        """
-        bu = self.user_bias(support_items, support_ratings, mask)
-        res = self.residuals(support_items, support_ratings, mask, bu)
-        vectors = self.item_table(support_items)
-
-        if self.expert_c is None:
-            zeros = vectors.new_zeros(vectors.shape[0], self.d)
-            return bu, zeros, zeros
-
-        information, precision, _ = self.expert_c(
-            vectors, res, mask, support_items)
-        return bu, information, precision
 
     def prior(self, attributes, information, mask):
         """
-        The prior mean, and the two precisions that produced it.
+        The prior mean, split into the part each expert contributed.
 
         When Expert A is absent the attribute mean is zero, which turns
         the estimate into shrinkage towards the origin. That is the
@@ -201,14 +187,13 @@ class LifeMoE(nn.Module):
         is needed for it.
 
         Returns
-          m   (B, d)
-          pa  (B, d)
-          pb  (B, d)
+          part_a  (B, d)
+          part_b  (B, d)
+        whose sum is the prior mean.
         """
         batch = information.shape[0]
 
-        pa = F.softplus(self.raw_a_precision).unsqueeze(0)
-        pa = pa.expand(batch, self.d)
+        pa = F.softplus(self.raw_a_precision).unsqueeze(0).expand(batch, self.d)
 
         if self.expert_a is None:
             m_a = information.new_zeros(batch, self.d)
@@ -216,14 +201,70 @@ class LifeMoE(nn.Module):
             m_a = self.expert_a(attributes)
 
         if self.expert_b is None:
-            pb = information.new_zeros(batch, self.d)
-            return m_a, pa, pb
+            return m_a, information.new_zeros(batch, self.d)
 
         z_b, confidence = self.expert_b(information, mask)
         pb = F.softplus(self.raw_b_precision).unsqueeze(0) * confidence
 
-        m = (pa * m_a + pb * z_b) / (pa + pb)
-        return m, pa, pb
+        total = pa + pb
+        return pa * m_a / total, pb * z_b / total
+
+    # ------------------------------------------------------------------
+    # The posterior
+    # ------------------------------------------------------------------
+
+    def posterior(self, m, support_vectors, residuals, mask, support_items):
+        """
+        The exact posterior mean.
+
+        Writing S for the diagonal matrix of sqrt(tau) with zeros on the
+        padded positions, F = S E for the scaled support vectors and
+        g = S y for the scaled residuals, the Woodbury identity gives
+
+            A  = P0^-1                      (diagonal, so free)
+            u  = m + A F^T g
+            z  = u - A F^T (I + F A F^T)^-1 F u
+
+        The matrix inverted is k by k rather than d by d, and the zeros
+        that padding puts into S leave the identity on those rows, so the
+        system stays well conditioned and padded ratings contribute
+        nothing.
+
+        With no ratings F is zero, u is m and z is m exactly.
+        """
+        if self.expert_c is None:
+            return m
+
+        p0 = F.softplus(self.raw_prior_precision)                 # (d,)
+        a = 1.0 / p0                                              # (d,)
+
+        tau = self.expert_c.rating_precision(support_items, mask)  # (B, L)
+        s = tau.clamp(min=0.0).sqrt()
+
+        scaled = support_vectors * s.unsqueeze(-1)                # (B, L, d)
+        g = residuals * s                                         # (B, L)
+
+        if self.combine == "isotropic":
+            # The fixed-rule ablation. Every item vector is treated as
+            # orthogonal to every other and of the mean length, so the
+            # handover depends only on how many ratings there are.
+            information = (scaled * g.unsqueeze(-1)).sum(dim=1)
+            k = mask.sum(dim=1, keepdim=True)
+            return (p0 * m + information) / (p0 + k * self.norm_square)
+
+        u = m + (scaled * g.unsqueeze(-1)).sum(dim=1) * a         # (B, d)
+
+        scaled_a = scaled * a                                     # (B, L, d)
+        gram = torch.bmm(scaled_a, scaled.transpose(1, 2))        # (B, L, L)
+
+        length = gram.shape[1]
+        eye = torch.eye(length, device=gram.device, dtype=gram.dtype)
+        system = gram + eye
+
+        rhs = torch.bmm(scaled, u.unsqueeze(-1))                  # (B, L, 1)
+        solution = torch.linalg.solve(system, rhs)                # (B, L, 1)
+
+        return u - (scaled_a * solution).sum(dim=1)               # (B, d)
 
     # ------------------------------------------------------------------
     # Forward
@@ -235,62 +276,74 @@ class LifeMoE(nn.Module):
 
         Returns
           predictions  (B, Q) a rating for each target item
-          weights      (B, 3) how the estimate was composed, in the order
-                       Expert A, Expert B, Expert C. Diagnostic only;
-                       nothing in the model consumes it.
+          weights      (B, 3) how much of the personalised part of the
+                       prediction came from Expert A, Expert B and
+                       Expert C. Diagnostic only; nothing consumes it.
         """
         support_items = batch["support_items"]
         support_ratings = batch["support_ratings"]
         mask = batch["support_mask"]
 
-        bu, information, precision = self.evidence(
-            support_items, support_ratings, mask)
+        bu = self.user_bias(support_items, support_ratings, mask)
+        res = self.residuals(support_items, support_ratings, mask, bu)
+        support_vectors = self.item_table(support_items)
 
-        m, pa, pb = self.prior(batch["attributes"], information, mask)
-
-        p0 = F.softplus(self.raw_prior_precision).unsqueeze(0)
-
-        if self.combine == "count" and self.expert_c is not None:
-            # The fixed-rule ablation: the handover depends only on how
-            # many ratings there are, not on what they were.
-            k = mask.sum(dim=1, keepdim=True)
-            data_precision = (k * self.mean_square).expand(-1, self.d)
+        if self.expert_c is None:
+            information = support_vectors.new_zeros(
+                support_vectors.shape[0], self.d)
         else:
-            data_precision = precision
+            information, _, _ = self.expert_c(
+                support_vectors, res, mask, support_items)
 
-        z = (p0 * m + information) / (p0 + data_precision)
+        part_a, part_b = self.prior(batch["attributes"], information, mask)
+        m = part_a + part_b
 
-        predictions = self.score(z, bu, batch["query_items"])
-        weights = self.blend_weights(p0, data_precision, pa, pb)
+        z = self.posterior(m, support_vectors, res, mask, support_items)
+
+        query_vectors = self.item_table(batch["query_items"])      # (B, Q, d)
+        item_b = self.item_bias(batch["query_items"]).squeeze(-1)  # (B, Q)
+
+        interaction = (query_vectors * z.unsqueeze(1)).sum(dim=-1)
+        predictions = self.mu + bu + item_b + interaction
+
+        weights = self.blend_weights(
+            query_vectors, batch["query_mask"], part_a, part_b, z - m)
         return predictions, weights
 
-    def blend_weights(self, p0, data_precision, pa, pb):
+    def blend_weights(self, query_vectors, query_mask, part_a, part_b, delta):
         """
-        The share of the estimate contributed by each source.
+        Decompose the personalised part of the prediction.
 
-        The three columns sum to one. The first two are the split of the
-        prior between Expert A and Expert B; the third is the share taken
-        by Expert C, the user's own ratings. Averaging over dimensions
-        gives one number per expert per user, which is what the lifecycle
-        figure plots.
-        """
-        alpha = (p0 / (p0 + data_precision)).mean(dim=1)
-        frac_a = (pa / (pa + pb + 1e-8)).mean(dim=1)
-        return torch.stack(
-            [alpha * frac_a, alpha * (1.0 - frac_a), 1.0 - alpha], dim=1)
+        The inner product is linear in the user vector, so the score each
+        query item receives splits exactly into what the attribute prior
+        contributed, what the borrowed neighbourhood vector contributed,
+        and what the user's own ratings moved it by. Reporting the shares
+        of the absolute contributions, averaged over the real query items,
+        gives one number per expert per user.
 
-    def score(self, z, bu, query_items):
+        Measuring this on the predictions rather than on the precision
+        matrix matters. With 384 latent dimensions and at most eighty
+        ratings, most directions are never touched by any evidence, so a
+        precision-based share would be dominated by dimensions that play
+        no part in the answer.
         """
-        One inner product per candidate item.
+        def share(vector):
+            contribution = (query_vectors * vector.unsqueeze(1)).sum(dim=-1)
+            return (contribution.abs() * query_mask).sum(dim=1)
 
-        z            (B, d)
-        bu           (B, 1)
-        query_items  (B, Q)
-        """
-        e = self.item_table(query_items)                  # (B, Q, d)
-        item_b = self.item_bias(query_items).squeeze(-1)  # (B, Q)
-        interaction = (e * z.unsqueeze(1)).sum(dim=-1)    # (B, Q)
-        return self.mu + bu + item_b + interaction
+        a = share(part_a)
+        b = share(part_b)
+        c = share(delta)
+        total = a + b + c
+
+        # At initialisation every contribution is exactly zero, because
+        # Expert A's output layer starts at zero and there is nothing to
+        # move the estimate. Report that as the prior holding everything,
+        # which is what it means, rather than as three zeros.
+        empty = total < 1e-8
+        a = torch.where(empty, torch.ones_like(a), a)
+        total = torch.where(empty, torch.ones_like(total), total)
+        return torch.stack([a / total, b / total, c / total], dim=1)
 
     # ------------------------------------------------------------------
     # Reference bank
@@ -299,7 +352,7 @@ class LifeMoE(nn.Module):
     @torch.no_grad()
     def encode_bank(self, support_items, support_ratings, mask, attributes):
         """
-        Encode reference users for Expert N's bank.
+        Encode reference users for Expert B's bank.
 
         The key is the direction of their evidence, which is what a
         target user's short history is matched against. The value is
@@ -310,18 +363,24 @@ class LifeMoE(nn.Module):
         must not depend on other reference users, or the bank would be
         defined in terms of itself.
         """
-        bu, information, precision = self.evidence(
-            support_items, support_ratings, mask)
+        bu = self.user_bias(support_items, support_ratings, mask)
+        res = self.residuals(support_items, support_ratings, mask, bu)
+        support_vectors = self.item_table(support_items)
 
-        batch = information.shape[0]
-        if self.expert_a is None:
-            m_a = information.new_zeros(batch, self.d)
+        batch = support_items.shape[0]
+
+        if self.expert_c is None:
+            information = support_vectors.new_zeros(batch, self.d)
         else:
-            m_a = self.expert_a(attributes)
+            information, _, _ = self.expert_c(
+                support_vectors, res, mask, support_items)
 
-        p0 = F.softplus(self.raw_prior_precision).unsqueeze(0)
-        z = (p0 * m_a + information) / (p0 + precision)
+        if self.expert_a is None:
+            m = information.new_zeros(batch, self.d)
+        else:
+            m = self.expert_a(attributes)
 
+        z = self.posterior(m, support_vectors, res, mask, support_items)
         return information, z
 
 
