@@ -198,6 +198,70 @@ def build_bank(model, users, histories, item_index, attributes, user_row,
 # Evaluation
 # ----------------------------------------------------------------------
 
+def report_nonfinite(model, batch, predictions):
+    """
+    Say which quantity went bad, so a NaN can be traced in one run.
+
+    Checked in the order the forward pass computes them, so the first
+    line that reports trouble is the first place it arose.
+    """
+    lines = ["", "non-finite value during training", "=" * 34]
+
+    for name, tensor in batch.items():
+        if tensor.dtype.is_floating_point and not torch.isfinite(tensor).all():
+            lines.append(f"  batch[{name!r}] contains non-finite values")
+
+    for name, parameter in model.named_parameters():
+        if not torch.isfinite(parameter).all():
+            lines.append(f"  parameter {name} is already non-finite")
+
+    with torch.no_grad():
+        support_items = batch["support_items"]
+        support_ratings = batch["support_ratings"]
+        mask = batch["support_mask"]
+
+        stages = []
+        bu = model.user_bias(support_items, support_ratings, mask)
+        stages.append(("user bias", bu))
+        res = model.residuals(support_items, support_ratings, mask, bu)
+        stages.append(("residuals", res))
+        vectors = model.item_table(support_items)
+        stages.append(("item vectors of the support", vectors))
+
+        if model.expert_c is not None:
+            tau = model.expert_c.rating_precision_raw(support_items)
+            stages.append(("rating precisions", tau))
+            information, precision, _ = model.expert_c(
+                vectors, res, mask, support_items)
+            stages.append(("information", information))
+            stages.append(("precision", precision))
+        else:
+            information = vectors.new_zeros(vectors.shape[0], model.d)
+
+        part_a, part_b = model.prior(batch["attributes"], information, mask)
+        stages.append(("Expert A contribution", part_a))
+        stages.append(("Expert B contribution", part_b))
+
+        z = model.posterior(part_a + part_b, vectors, res, mask, support_items)
+        stages.append(("posterior mean", z))
+        stages.append(("predictions", predictions))
+
+        for label, tensor in stages:
+            if torch.isfinite(tensor).all():
+                biggest = tensor.abs().max().item()
+                lines.append(f"  ok    {label:<28} largest |value| {biggest:.4g}")
+            else:
+                lines.append(f"  BAD   {label:<28} first non-finite here")
+                break
+
+    lines.append("")
+    lines.append(f"  support lengths in this batch: "
+                 f"{int(batch['support_mask'].sum(dim=1).min())} to "
+                 f"{int(batch['support_mask'].sum(dim=1).max())}")
+    lines.append("")
+    return "\n".join(lines)
+
+
 def evaluate(model, loader, device):
     """
     Accuracy as a function of how much history the model was given.
@@ -268,6 +332,14 @@ def main():
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
+
+    # The posterior solve is sensitive to matmul precision: TF32 keeps
+    # only ten mantissa bits, which is not enough for the Gram matrix of
+    # a long support of highly correlated item vectors. Turning it off
+    # costs little at this scale and removes a source of silent NaN on
+    # Ampere and later cards.
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     experts = tuple(args.experts)
@@ -433,8 +505,22 @@ def main():
             total, mse = loss_function(
                 predictions, batch["query_ratings"], batch["query_mask"])
 
+            # Stop at the first non-finite loss and say what produced it.
+            # Running on silently turns every later epoch into NaN and
+            # loses all trace of where the trouble began.
+            if not torch.isfinite(total):
+                raise RuntimeError(report_nonfinite(model, batch, predictions))
+
             optimiser.zero_grad()
             total.backward()
+
+            bad = [n for n, q in model.named_parameters()
+                   if q.grad is not None and not torch.isfinite(q.grad).all()]
+            if bad:
+                raise RuntimeError(
+                    "non-finite gradients on: " + ", ".join(bad) +
+                    "\n" + report_nonfinite(model, batch, predictions))
+
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             optimiser.step()
 

@@ -243,6 +243,25 @@ class ExpertC(nn.Module):
         self.item_log_precision = nn.Embedding(n_items, 1)
         nn.init.constant_(self.item_log_precision.weight, inverse_softplus(1.0))
 
+    def rating_precision_raw(self, support_items):
+        """
+        The precision of a rating of each item, before masking.
+
+        Strictly positive everywhere, which matters because the posterior
+        takes its square root. Taking the root of a masked value would
+        mean taking the root of exactly zero on the padded positions,
+        where the derivative is not finite.
+
+        support_items  (B, L) -> (B, L)
+        """
+        if self.learn_noise:
+            raw = self.item_log_precision(support_items).squeeze(-1)
+        else:
+            raw = torch.full(support_items.shape, inverse_softplus(1.0),
+                             device=support_items.device,
+                             dtype=torch.float32)
+        return F.softplus(raw)
+
     def rating_precision(self, support_items, mask):
         """
         support_items  (B, L) row numbers of the rated items
@@ -251,11 +270,7 @@ class ExpertC(nn.Module):
         Returns (B, L), the precision of each observation, zero on the
         padded positions so they contribute nothing to either statistic.
         """
-        if self.learn_noise:
-            raw = self.item_log_precision(support_items).squeeze(-1)
-        else:
-            raw = torch.full_like(mask, inverse_softplus(1.0))
-        return F.softplus(raw) * mask
+        return self.rating_precision_raw(support_items) * mask
 
     def forward(self, support_vectors, residuals, mask, support_items):
         """

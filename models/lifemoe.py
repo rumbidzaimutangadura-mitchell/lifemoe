@@ -235,11 +235,18 @@ class LifeMoE(nn.Module):
         if self.expert_c is None:
             return m
 
-        p0 = F.softplus(self.raw_prior_precision)                 # (d,)
+        # The floor keeps the reciprocal finite if training ever drives the
+        # prior precision towards zero. Without it a single bad step turns
+        # every later forward pass into NaN with no trace of the cause.
+        p0 = F.softplus(self.raw_prior_precision).clamp(min=1e-4)  # (d,)
         a = 1.0 / p0                                              # (d,)
 
-        tau = self.expert_c.rating_precision(support_items, mask)  # (B, L)
-        s = tau.clamp(min=0.0).sqrt()
+        # The square root is taken before the mask is applied, so it is
+        # never evaluated at exactly zero. softplus is strictly positive,
+        # so the derivative stays finite, and the mask then sets the
+        # padded positions to exact zeros in the forward pass.
+        tau = self.expert_c.rating_precision_raw(support_items)    # (B, L)
+        s = tau.sqrt() * mask
 
         scaled = support_vectors * s.unsqueeze(-1)                # (B, L, d)
         g = residuals * s                                         # (B, L)
@@ -262,7 +269,21 @@ class LifeMoE(nn.Module):
         system = gram + eye
 
         rhs = torch.bmm(scaled, u.unsqueeze(-1))                  # (B, L, 1)
-        solution = torch.linalg.solve(system, rhs)                # (B, L, 1)
+
+        # The system is symmetric and positive definite by construction,
+        # so a Cholesky factorisation is both cheaper and better behaved
+        # than a general solve. On CUDA a general solve that meets an
+        # ill-conditioned matrix returns NaN silently rather than raising,
+        # which is exactly the failure that is hardest to trace. The
+        # fallback covers the case where the factorisation itself fails.
+        factor, info = torch.linalg.cholesky_ex(system)
+        if int(info.max()) != 0:
+            system = system + 1e-4 * eye
+            factor, info = torch.linalg.cholesky_ex(system)
+        if int(info.max()) == 0:
+            solution = torch.cholesky_solve(rhs, factor)
+        else:
+            solution = torch.linalg.solve(system, rhs)            # (B, L, 1)
 
         return u - (scaled_a * solution).sum(dim=1)               # (B, d)
 
