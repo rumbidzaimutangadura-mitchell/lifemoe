@@ -70,6 +70,10 @@ def parse_args():
                    help="share of the training split reserved as the "
                         "reference bank; these users are never targets")
     p.add_argument("--bank-max-history", type=int, default=200)
+    p.add_argument("--reserve-bank", action="store_true",
+                   help="carve out the bank split even when Expert B is "
+                        "absent, so an ablation without B trains on exactly "
+                        "the same users as one with it")
 
     p.add_argument("--fixed-noise", action="store_true",
                    help="hold every rating precision at one instead of "
@@ -371,7 +375,12 @@ def main():
     order = rng.permutation(len(train_users))
     shuffled = [train_users[i] for i in order]
 
-    if "B" in experts:
+    # The bank is carved out of the training split, so a run with Expert B
+    # has fewer users to fit on than one without. Comparing the two
+    # directly would charge Expert B for the missing users as well as for
+    # its own contribution. Passing --reserve-bank holds the same users
+    # back without using them, which makes the ablation honest.
+    if "B" in experts or args.reserve_bank:
         n_bank = max(int(round(args.bank_frac * len(shuffled))), 1)
     else:
         n_bank = 0
