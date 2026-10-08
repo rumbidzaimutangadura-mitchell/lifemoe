@@ -1,20 +1,25 @@
 """
-The three experts.
-
-Each expert supplies one ingredient of a single Bayesian estimate of the
-user's latent vector. None of them produces a prediction on its own and
-none of them is scored separately: the combination happens in lifemoe.py
-and one inner product per candidate item follows it.
+The experts.
 
     Expert A   attribute prior mean      reads the registration record
-    Expert B   neighbourhood prior       reads other users in the bank
+    Expert B   the few-shot component    two variants, see below
     Expert C   evidence from ratings     reads this user's own ratings
 
-The three read three different sources. That is what stops any one of
-them from substituting for another, which is the defect that made an
-earlier form of Expert B redundant: when B and C both read the target
-user's own ratings and both returned a vector, nothing in the data could
-distinguish them, and the combination collapsed to an arbitrary split.
+Expert B exists in two forms, selected at the command line:
+
+    hyper      meta-learned modulation. The history is summarised, a
+               hypernetwork turns that summary and the lifecycle state
+               into a scale and a shift, and those modulate a shared
+               transformation. Amortised: no gradient steps at serving.
+
+    neighbour  differentiable nearest-neighbour retrieval over a bank of
+               reference users. The target's few ratings are used as a
+               lookup key rather than as data, and the matched users'
+               estimated vectors are borrowed.
+
+Both can be placed in parallel with the other experts, where Expert B
+contributes to the prior, or in sequence, where it fits only what Experts
+A and C leave unexplained. lifemoe.py holds that choice.
 """
 
 import math
@@ -25,110 +30,124 @@ import torch.nn.functional as F
 
 
 def inverse_softplus(y):
-    """Return x such that softplus(x) = y, for y > 0.
-
-    Used so that a parameter which must stay positive can be initialised
-    at a chosen value rather than at whatever softplus(0) happens to be.
-    """
+    """Return x such that softplus(x) = y, for y > 0."""
     y = float(y)
-    if y > 20.0:
-        return y
-    return math.log(math.expm1(y))
+    return y if y > 20.0 else math.log(math.expm1(y))
 
 
 # ----------------------------------------------------------------------
-# Expert A: the prior mean, from the registration record
+# Expert A
 # ----------------------------------------------------------------------
 
 class ExpertA(nn.Module):
     """
-    Attribute mapping.
+    Attribute mapping, and the mean of the prior.
 
     The only component available before any rating exists. It maps the
-    one-hot registration record into the item space through a small
-    feed-forward network, so training places a user near the items that
-    people with similar records rate highly.
-
+    one-hot registration record into the item space, so training places a
+    user near the items that people with similar records rate highly.
     Nothing user-specific is stored, so a user seen for the first time at
     prediction is handled exactly like one seen during training.
-
-    In the probabilistic reading of the framework this network supplies
-    the mean of the prior over the user's latent vector.
     """
 
     def __init__(self, n_attributes, d, hidden=256, dropout=0.1):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Linear(n_attributes, hidden),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden, hidden),
-            nn.ReLU(),
-            nn.Dropout(dropout),
+            nn.Linear(n_attributes, hidden), nn.ReLU(), nn.Dropout(dropout),
+            nn.Linear(hidden, hidden), nn.ReLU(), nn.Dropout(dropout),
             nn.Linear(hidden, d),
         )
-
-        # The output layer starts at zero, so an untrained model predicts
-        # the bias baseline rather than a random point in the item space.
-        # Without this the first epochs are spent undoing an arbitrary
-        # displacement, which on a 384-dimensional table is large.
+        # Start at zero so an untrained model predicts the bias baseline
+        # rather than a random point in a high-dimensional space.
         nn.init.zeros_(self.net[-1].weight)
         nn.init.zeros_(self.net[-1].bias)
 
     def forward(self, attributes):
-        """attributes: (B, n_attributes) -> (B, d)"""
         return self.net(attributes)
 
 
 # ----------------------------------------------------------------------
-# Expert B: the prior refined by similar users
+# Expert B, variant one: meta-learned modulation
 # ----------------------------------------------------------------------
 
-class ExpertB(nn.Module):
+class ExpertBHyper(nn.Module):
     """
-    Neighbourhood prior.
+    Meta-learned modulation.
 
-    The component that addresses the phase in which a few ratings exist
-    but are too sparse for a representation to be estimated from them
-    directly. It does not attempt to estimate one. It is the only expert
-    that reads data belonging to other people.
+        z_B = gamma * phi(h) + beta,   (gamma, beta) = g(h, s)
 
-    With three ratings Expert C has three data points to work with.
-    Expert B uses those same three ratings not as data but as a lookup
-    key: it finds users whose evidence points in the same direction and
-    borrows their well estimated vectors, each of which may rest on
-    hundreds of ratings. That information is not present in the target
-    user's own history, so no amount of capacity in Expert C could
-    reproduce it. This is what makes the expert non-substitutable, and it
-    is the property the earlier modulation-based version lacked.
+    The history is summarised into h, a hypernetwork reads that summary
+    together with the lifecycle state s and emits a scale and a shift,
+    and those modulate a shared transformation phi. Only the scale and
+    the shift are user-specific, and both come out of a forward pass, so
+    nothing is optimised when a user is served.
 
-    The bank holds two things for every reference user:
+    The scale starts at one and the shift at zero, so an untrained
+    modulation leaves phi's output unchanged rather than destroying it.
+    """
 
-        key    the direction of their evidence vector, unit length
-        value  their estimated latent vector
+    def __init__(self, d, hidden=256, dropout=0.1, n_state=4):
+        super().__init__()
+        self.phi = nn.Sequential(
+            nn.Linear(d, hidden), nn.ReLU(), nn.Dropout(dropout),
+            nn.Linear(hidden, d),
+        )
+        self.hyper = nn.Sequential(
+            nn.Linear(d + n_state, hidden), nn.ReLU(),
+            nn.Linear(hidden, 2 * d),
+        )
+        nn.init.zeros_(self.hyper[-1].weight)
+        nn.init.zeros_(self.hyper[-1].bias)
 
-    Both are recomputed between epochs from the current item table and
-    held fixed within an epoch, so a training step does not back
-    propagate through the whole reference population.
+    def summarise(self, item_vectors, residuals, mask):
+        """
+        Reduce a variable-length history to one vector.
 
-    The reference users are a held-out slice of the training split and
-    are never used as targets, so a user can never retrieve itself. That
-    separation is the guard against leakage and is enforced in train.py.
+        Each rated item contributes its vector weighted by how far the
+        rating departed from the baseline, averaged rather than summed so
+        the summary keeps the same scale whether the history holds three
+        ratings or fifty.
+        """
+        weighted = item_vectors * (residuals * mask).unsqueeze(-1)
+        count = mask.sum(dim=1, keepdim=True).clamp(min=1.0)
+        return weighted.sum(dim=1) / count
+
+    def forward(self, item_vectors, residuals, mask, state, **unused):
+        h = self.summarise(item_vectors, residuals, mask)
+
+        gamma, beta = self.hyper(torch.cat([h, state], dim=-1)).chunk(2, dim=-1)
+        z = (1.0 + gamma) * self.phi(h) + beta
+
+        has_history = (mask.sum(dim=1, keepdim=True) > 0).float()
+        return z * has_history, has_history
+
+
+# ----------------------------------------------------------------------
+# Expert B, variant two: neighbourhood retrieval
+# ----------------------------------------------------------------------
+
+class ExpertBNeighbour(nn.Module):
+    """
+    Differentiable nearest-neighbour retrieval.
+
+    The only component that reads data belonging to other people. With
+    three ratings Expert C has three data points; this expert uses those
+    same three as a lookup key into a bank of reference users whose
+    vectors rest on hundreds of ratings each.
+
+    The bank holds a unit-length key, the direction of a reference user's
+    evidence, and a value, their estimated vector. It is recomputed
+    between epochs and held fixed within one, so a training step does not
+    back propagate through the whole reference population. The reference
+    users are a held-out slice of the training split, so a user can never
+    retrieve itself.
     """
 
     def __init__(self, d, n_neighbours=20, temperature=0.1):
         super().__init__()
         self.n_neighbours = int(n_neighbours)
-
-        # The softmax temperature over neighbour similarity, learned in
-        # log space so it stays positive. Small values concentrate the
-        # borrowed vector on the closest matches.
         self.log_temperature = nn.Parameter(
-            torch.tensor(math.log(float(temperature)))
-        )
-
-        # The bank is not part of the model's learned state, so it is not
-        # written into checkpoints.
+            torch.tensor(math.log(float(temperature))))
         self.register_buffer("keys", torch.zeros(0, d), persistent=False)
         self.register_buffer("values", torch.zeros(0, d), persistent=False)
 
@@ -138,157 +157,81 @@ class ExpertB(nn.Module):
 
     @torch.no_grad()
     def set_bank(self, keys, values):
-        """Install a freshly computed reference bank."""
         self.keys = F.normalize(keys.detach(), dim=-1).to(self.keys.device)
         self.values = values.detach().to(self.values.device)
 
-    def forward(self, query, mask):
-        """
-        query  (B, d) the target user's information vector from Expert C
-        mask   (B, L) the support mask, used only to detect an empty history
+    def forward(self, item_vectors, residuals, mask, state,
+                information=None, **unused):
+        batch = mask.shape[0]
+        device = mask.device
+        d = self.keys.shape[1] if self.ready else (
+            information.shape[1] if information is not None else 0)
 
-        Returns
-          z_b         (B, d) the borrowed vector
-          confidence  (B, 1) how much this borrowing should be trusted
-        """
-        batch, d = query.shape[0], query.shape[1]
+        if not self.ready or information is None:
+            return (torch.zeros(batch, d, device=device),
+                    torch.zeros(batch, 1, device=device))
 
-        if not self.ready:
-            zero = query.new_zeros(batch, d)
-            return zero, query.new_zeros(batch, 1)
-
-        # Cosine similarity. Matching in vector space rather than by
-        # shared item identifiers matters: two users who rated different
-        # but similar films still land near each other, and with three
-        # ratings exact overlap would almost never occur.
-        q = F.normalize(query, dim=-1)
-        similarity = q @ self.keys.t()                       # (B, N)
-
+        # Cosine similarity in vector space rather than by shared item
+        # identifiers: two users who rated different but similar films
+        # still match, and with three ratings exact overlap is rare.
+        similarity = F.normalize(information, dim=-1) @ self.keys.t()
         m = min(self.n_neighbours, self.keys.shape[0])
-        top, index = similarity.topk(m, dim=1)               # (B, m)
+        top, index = similarity.topk(m, dim=1)
 
-        temperature = self.log_temperature.exp().clamp(min=1e-3)
-        weights = F.softmax(top / temperature, dim=1)        # (B, m)
+        weights = F.softmax(
+            top / self.log_temperature.exp().clamp(min=1e-3), dim=1)
+        z = (self.values[index] * weights.unsqueeze(-1)).sum(dim=1)
 
-        neighbours = self.values[index]                      # (B, m, d)
-        z = (neighbours * weights.unsqueeze(-1)).sum(dim=1)  # (B, d)
-
-        # With no ratings there is no query, so nothing can be matched
-        # and the expert must contribute nothing. When there are ratings
-        # but the closest matches are poor, the average similarity is low
-        # and the borrowed vector is trusted correspondingly less.
+        # No ratings means no query, so nothing to match. Poor matches
+        # mean low average similarity and correspondingly low trust.
         has_history = (mask.sum(dim=1, keepdim=True) > 0).float()
         confidence = top.mean(dim=1, keepdim=True).clamp(min=0.0) * has_history
-
         return z * has_history, confidence
 
 
 # ----------------------------------------------------------------------
-# Expert C: the likelihood, from the user's own ratings
+# Expert C
 # ----------------------------------------------------------------------
 
 class ExpertC(nn.Module):
     """
-    Evidence from the user's own ratings.
-
-    Ordinary matrix factorisation stores a vector for each user, learned
-    during training. That fails twice here: a user who registers
-    afterwards has no vector at all, and a user who was present has one
-    frozen until the next training run, so it does not reflect the
-    ratings they add in the meantime. The asymmetric formulation drops
-    the stored user vector and builds the estimate from the items the
-    user has rated.
-
-    This expert does not return a user vector. It returns the two
-    quantities a Gaussian likelihood contributes to a posterior:
+    Evidence from the user's own ratings, as sufficient statistics.
 
         information   sum_j  tau_j * y_uj * e_j
-        precision     sum_j  tau_j * e_j^2
+        precision     sum_j  tau_j * e_j e_j^T
 
-    where y_uj is the residual of rating j after the global mean, the
-    user bias and the item bias have been removed, e_j is the item
-    vector, and tau_j is the precision of that observation, that is, one
-    over its noise variance. An item rated above expectation is added,
-    one rated below is subtracted, and one rated as expected contributes
-    nothing. Dislike therefore carries information, which is what
-    explicit feedback provides and binary interaction data cannot.
+    Returning these rather than a vector is what lets the combination be
+    derived rather than guessed: a vector carries no indication of how
+    much it should be trusted, an information and precision pair carries
+    both.
 
-    Returning sufficient statistics rather than a vector is what allows
-    the combination in lifemoe.py to be derived rather than guessed. A
-    vector carries no indication of how much it should be trusted; an
-    information and precision pair carries both.
-
-    tau_j is a learned quantity, one scalar per item. It says how
-    informative a rating of that item is as evidence about the person who
-    gave it. A rating of a film that almost everyone scores alike says
-    little; a rating of a divisive film says a lot. Because tau is fitted
-    across the whole user population and applied to a new user in a
-    single forward pass, this is the amortised meta-learning component of
-    the framework.
-
-    Setting learn_noise to False freezes every tau at one, which turns
-    the posterior into ordinary count-based shrinkage. That is the
-    ablation which tests whether learning the noise model earns its
-    place.
+    tau_j is learned, one scalar per item: how informative a rating of
+    that film is about the person who gave it. Fitted across the whole
+    population and applied to a new user in one forward pass, which is
+    the amortised meta-learning component of the framework. With
+    learn_noise off every tau is held at one.
     """
 
     def __init__(self, n_items, learn_noise=True):
         super().__init__()
         self.learn_noise = bool(learn_noise)
-
-        # One raw parameter per item, pushed through softplus so the
-        # precision it represents can never go negative. Initialised so
-        # that every item starts at precision exactly one, which makes
-        # the untrained model identical to the fixed-noise ablation.
         self.item_log_precision = nn.Embedding(n_items, 1)
         nn.init.constant_(self.item_log_precision.weight, inverse_softplus(1.0))
 
     def rating_precision_raw(self, support_items):
-        """
-        The precision of a rating of each item, before masking.
-
-        Strictly positive everywhere, which matters because the posterior
-        takes its square root. Taking the root of a masked value would
-        mean taking the root of exactly zero on the padded positions,
-        where the derivative is not finite.
-
-        support_items  (B, L) -> (B, L)
-        """
+        """Strictly positive, before masking, so its square root is safe."""
         if self.learn_noise:
             raw = self.item_log_precision(support_items).squeeze(-1)
         else:
             raw = torch.full(support_items.shape, inverse_softplus(1.0),
-                             device=support_items.device,
-                             dtype=torch.float32)
+                             device=support_items.device, dtype=torch.float32)
         return F.softplus(raw)
 
     def rating_precision(self, support_items, mask):
-        """
-        support_items  (B, L) row numbers of the rated items
-        mask           (B, L) one where real, zero where padding
-
-        Returns (B, L), the precision of each observation, zero on the
-        padded positions so they contribute nothing to either statistic.
-        """
         return self.rating_precision_raw(support_items) * mask
 
     def forward(self, support_vectors, residuals, mask, support_items):
-        """
-        support_vectors  (B, L, d) the item vectors of the rated items
-        residuals        (B, L)    rating minus baseline expectation
-        mask             (B, L)
-        support_items    (B, L)
-
-        Returns
-          information  (B, d)
-          precision    (B, d)
-          tau          (B, L)  kept for diagnostics
-        """
         tau = self.rating_precision(support_items, mask)
-
-        weighted = support_vectors * (tau * residuals).unsqueeze(-1)
-        information = weighted.sum(dim=1)
-
-        precision = ((support_vectors ** 2) * tau.unsqueeze(-1)).sum(dim=1)
-
+        information = (support_vectors * (tau * residuals).unsqueeze(-1)).sum(1)
+        precision = ((support_vectors ** 2) * tau.unsqueeze(-1)).sum(1)
         return information, precision, tau

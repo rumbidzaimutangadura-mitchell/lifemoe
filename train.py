@@ -44,8 +44,24 @@ EXPERTS = ["A attributes", "B neighbours", "C own ratings"]
 
 def parse_args():
     p = argparse.ArgumentParser()
-    p.add_argument("--experts", default="ABC",
+    p.add_argument("--experts", default="AC",
                    help="which experts to use, e.g. ABC, AC, A, C")
+    p.add_argument("--expert-b", default="neighbour",
+                   choices=["neighbour", "hyper", "none"],
+                   help="which form Expert B takes: nearest-neighbour "
+                        "retrieval, or the meta-learned hypernetwork")
+    p.add_argument("--arch", default="parallel",
+                   choices=["parallel", "sequence"],
+                   help="'parallel' puts Expert B in the prior beside "
+                        "Expert A; 'sequence' gives it only what Experts "
+                        "A and C leave unexplained, starting at zero")
+    p.add_argument("--latent-dim", type=int, default=None,
+                   help="size of the latent space; the default matches "
+                        "the encoder at 384, which is far more room than "
+                        "eighty ratings can fill")
+    p.add_argument("--negatives", type=int, default=100,
+                   help="sampled negatives per example for the ranking "
+                        "metrics")
     p.add_argument("--epochs", type=int, default=60)
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--lr", type=float, default=1e-3)
@@ -266,7 +282,50 @@ def report_nonfinite(model, batch, predictions):
     return "\n".join(lines)
 
 
-def evaluate(model, loader, device):
+RELEVANT = 4.0          # a rating at or above this counts as a hit
+
+
+def ranking_scores(model, batch, z, bu, n_negatives, n_items, generator):
+    """
+    Hit rate and NDCG at ten, against sampled negatives.
+
+    The rating metrics say how close a prediction is; they say nothing
+    about whether the right films reach the top of a list, which is what
+    a recommender is actually used for. Here each query item the user
+    rated at four or five is placed in a pool with randomly drawn items
+    and the pool is ranked by predicted rating.
+
+    Random items are treated as negatives. With roughly a hundred ratings
+    per user out of nearly four thousand films, a drawn item is one the
+    user rated about three times in a hundred, so the measure is slightly
+    pessimistic rather than wrong. This is the standard sampled-negative
+    protocol and the limitation belongs in the paper.
+    """
+    mask = batch["query_mask"]
+    ratings = batch["query_ratings"]
+    positives = (ratings >= RELEVANT) & (mask > 0)
+
+    negatives = torch.randint(0, n_items, (mask.shape[0], n_negatives),
+                              device=mask.device, generator=generator)
+    negative_scores = model.score(z, bu, negatives)          # (B, N)
+    positive_scores = model.score(z, bu, batch["query_items"])
+
+    # How many negatives outrank each positive. Rank one means none do.
+    rank = (negative_scores.unsqueeze(1)
+            > positive_scores.unsqueeze(2)).sum(dim=2) + 1   # (B, Q)
+
+    hit = ((rank <= 10) & positives).float()
+    gain = torch.where(rank <= 10, 1.0 / torch.log2(rank.float() + 1.0),
+                       torch.zeros_like(rank, dtype=torch.float32))
+    gain = gain * positives.float()
+
+    per_hit = hit.sum(dim=1)
+    per_gain = gain.sum(dim=1)
+    per_n = positives.float().sum(dim=1)
+    return per_hit, per_gain, per_n
+
+
+def evaluate(model, loader, device, n_negatives=100, n_items=None, seed=0):
     """
     Accuracy as a function of how much history the model was given.
 
@@ -274,59 +333,95 @@ def evaluate(model, loader, device):
     contributes: existing evaluations report a figure for users with no
     ratings and another for users with many, leaving the range through
     which every account passes unmeasured.
+
+    Four measures are reported at each length. RMSE and MAE describe how
+    close the predicted ratings are, and differ in how harshly they treat
+    large errors. Hit rate and NDCG at ten describe whether the films the
+    user liked reach the top of a ranked list. A model can do well on one
+    pair and poorly on the other, so reporting both is not padding.
     """
     model.eval()
+    generator = torch.Generator(device=device).manual_seed(seed)
 
-    total_error, total_count = 0.0, 0.0
-    by_k_error, by_k_count = {}, {}
-    by_k_weights, by_k_n = {}, {}
+    totals = {"se": 0.0, "ae": 0.0, "n": 0.0, "hit": 0.0, "gain": 0.0,
+              "pos": 0.0}
+    by_k = {}
+    per_user = []
 
     with torch.no_grad():
         for batch in loader:
             batch = {k: v.to(device) for k, v in batch.items()}
+            mask = batch["query_mask"]
+            targets = batch["query_ratings"]
 
-            predictions, weights = model(batch)
-            predictions = predictions.clamp(1.0, 5.0)
+            z, bu, part_a, part_b, part_c = model.user_vector(batch)
+            predictions = model.score(z, bu, batch["query_items"]).clamp(1.0, 5.0)
+            weights = model.blend_weights(
+                model.item_table(batch["query_items"]), mask,
+                part_a, part_b, part_c)
 
-            error = ((predictions - batch["query_ratings"]) ** 2) \
-                * batch["query_mask"]
+            squared = ((predictions - targets) ** 2) * mask
+            absolute = (predictions - targets).abs() * mask
+            counts = mask.sum(dim=1)
 
-            total_error += error.sum().item()
-            total_count += batch["query_mask"].sum().item()
+            hits, gains, n_pos = ranking_scores(
+                model, batch, z, bu, n_negatives, n_items, generator)
 
-            per_error = error.sum(dim=1).tolist()
-            per_count = batch["query_mask"].sum(dim=1).tolist()
-            ks = batch["k"].tolist()
+            totals["se"] += squared.sum().item()
+            totals["ae"] += absolute.sum().item()
+            totals["n"] += counts.sum().item()
+            totals["hit"] += hits.sum().item()
+            totals["gain"] += gains.sum().item()
+            totals["pos"] += n_pos.sum().item()
+
+            safe = counts.clamp(min=1.0)
+            per_user.extend((squared.sum(dim=1) / safe).sqrt().tolist())
+
             ws = weights.cpu().numpy()
+            for i, k in enumerate(batch["k"].tolist()):
+                row = by_k.setdefault(
+                    k, {"se": 0.0, "ae": 0.0, "n": 0.0, "hit": 0.0,
+                        "gain": 0.0, "pos": 0.0, "w": np.zeros(ws.shape[1]),
+                        "rows": 0})
+                row["se"] += squared[i].sum().item()
+                row["ae"] += absolute[i].sum().item()
+                row["n"] += counts[i].item()
+                row["hit"] += hits[i].item()
+                row["gain"] += gains[i].item()
+                row["pos"] += n_pos[i].item()
+                row["w"] += ws[i]
+                row["rows"] += 1
 
-            for i, k in enumerate(ks):
-                by_k_error[k] = by_k_error.get(k, 0.0) + per_error[i]
-                by_k_count[k] = by_k_count.get(k, 0.0) + per_count[i]
-                if k not in by_k_weights:
-                    by_k_weights[k] = np.zeros(ws.shape[1])
-                    by_k_n[k] = 0
-                by_k_weights[k] += ws[i]
-                by_k_n[k] += 1
+    def finish(d):
+        n = max(d["n"], 1.0)
+        pos = max(d["pos"], 1.0)
+        return {"rmse": (d["se"] / n) ** 0.5, "mae": d["ae"] / n,
+                "hr": d["hit"] / pos, "ndcg": d["gain"] / pos}
 
-    rmse = (total_error / max(total_count, 1)) ** 0.5
-    by_k = {
-        k: (by_k_error[k] / max(by_k_count[k], 1)) ** 0.5
-        for k in sorted(by_k_error)
-    }
-    blend_by_k = {
-        k: (by_k_weights[k] / by_k_n[k]).tolist()
-        for k in sorted(by_k_weights)
-    }
-    return rmse, by_k, blend_by_k
+    overall = finish(totals)
+    overall["per_user_sd"] = float(np.std(per_user)) if per_user else 0.0
+
+    detail = {}
+    for k in sorted(by_k):
+        row = finish(by_k[k])
+        row["blend"] = (by_k[k]["w"] / by_k[k]["rows"]).tolist()
+        detail[k] = row
+    return overall, detail
 
 
-def report(by_k, blend_by_k):
-    header = f"{'k':>5}  {'RMSE':>7}   " + "  ".join(f"{s:>13}" for s in EXPERTS)
+def report(overall, detail):
+    header = (f"{'k':>5}  {'RMSE':>7} {'MAE':>7} {'HR@10':>7} {'NDCG@10':>8}   "
+              + "  ".join(f"{s:>13}" for s in EXPERTS))
     print(header)
     print("-" * len(header))
-    for k in sorted(by_k):
-        shares = "  ".join(f"{w:>13.3f}" for w in blend_by_k[k])
-        print(f"{k:>5}  {by_k[k]:>7.4f}   {shares}")
+    for k in sorted(detail):
+        row = detail[k]
+        shares = "  ".join(f"{w:>13.3f}" for w in row["blend"])
+        print(f"{k:>5}  {row['rmse']:>7.4f} {row['mae']:>7.4f} "
+              f"{row['hr']:>7.4f} {row['ndcg']:>8.4f}   {shares}")
+    print(f"\noverall   RMSE {overall['rmse']:.4f}   MAE {overall['mae']:.4f}"
+          f"   HR@10 {overall['hr']:.4f}   NDCG@10 {overall['ndcg']:.4f}"
+          f"   per-user RMSE sd {overall['per_user_sd']:.4f}")
 
 
 # ----------------------------------------------------------------------
@@ -347,8 +442,11 @@ def main():
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     experts = tuple(args.experts)
-    print(f"device: {device}   experts: {''.join(experts)}   "
-          f"combine: {args.combine}   "
+    uses_bank = "B" in experts and args.expert_b == "neighbour"
+    print(f"device: {device}   experts: {''.join(experts)}"
+          f"{'/' + args.expert_b if 'B' in experts else ''}   "
+          f"arch: {args.arch}   "
+          f"latent: {args.latent_dim or 'encoder'}   "
           f"noise: {'fixed' if args.fixed_noise else 'learned'}\n")
 
     # --- data ---------------------------------------------------------
@@ -380,7 +478,7 @@ def main():
     # directly would charge Expert B for the missing users as well as for
     # its own contribution. Passing --reserve-bank holds the same users
     # back without using them, which makes the ablation honest.
-    if "B" in experts or args.reserve_bank:
+    if uses_bank or args.reserve_bank:
         n_bank = max(int(round(args.bank_frac * len(shuffled))), 1)
     else:
         n_bank = 0
@@ -453,6 +551,9 @@ def main():
         mu=mu,
         dropout=args.dropout,
         use_experts=experts,
+        expert_b=args.expert_b,
+        architecture=args.arch,
+        latent_dim=args.latent_dim,
         bias_shrinkage=args.bias_shrinkage,
         n_neighbours=args.neighbours,
         neighbour_temperature=args.neighbour_temperature,
@@ -497,7 +598,7 @@ def main():
     for epoch in range(1, args.epochs + 1):
         started = time.time()
 
-        if "B" in experts:
+        if uses_bank:
             keys, values = build_bank(
                 model, bank_users, histories, item_index, attributes,
                 user_row, device, max_history=args.bank_max_history,
@@ -537,7 +638,9 @@ def main():
             seen += batch["query_mask"].sum().item()
 
         train_rmse = (running / max(seen, 1)) ** 0.5
-        val_rmse, _, _ = evaluate(model, loaders["val"], device)
+        val_overall, _ = evaluate(model, loaders["val"], device,
+                                  args.negatives, len(item_ids), args.seed)
+        val_rmse = val_overall["rmse"]
 
         flag = ""
         if val_rmse < best["val"] - 1e-5:
@@ -563,22 +666,25 @@ def main():
     if best["state"] is not None:
         model.load_state_dict(best["state"], strict=False)
 
-    if "B" in experts:
+    if uses_bank:
         keys, values = build_bank(
             model, bank_users, histories, item_index, attributes,
             user_row, device, max_history=args.bank_max_history,
         )
         model.expert_b.set_bank(keys, values)
 
-    test_rmse, by_k, blend_by_k = evaluate(model, loaders["test"], device)
+    overall, detail = evaluate(model, loaders["test"], device,
+                               args.negatives, len(item_ids), args.seed)
+    test_rmse = overall["rmse"]
 
     print(f"\nbest epoch {best['epoch']}   val {best['val']:.4f}   "
           f"test {test_rmse:.4f}\n")
-    report(by_k, blend_by_k)
+    report(overall, detail)
 
-    floor = by_k.get(0)
+    floor = detail[0]["rmse"] if 0 in detail else None
     if floor is not None:
-        above = [k for k, v in by_k.items() if k > 0 and v > floor + 1e-4]
+        above = [k for k, v in detail.items()
+                 if k > 0 and v["rmse"] > floor + 1e-4]
         if above:
             print(f"\nwarning: worse than the zero-rating floor at k = "
                   f"{above}. The estimate is taking more from the "
@@ -592,9 +698,8 @@ def main():
         "n_bank_users": len(bank_users),
         "best_epoch": best["epoch"],
         "val_rmse": best["val"],
-        "test_rmse": test_rmse,
-        "rmse_by_k": by_k,
-        "blend_by_k": blend_by_k,
+        "test": overall,
+        "by_k": detail,
         "blend_order": EXPERTS,
     }
     out = RESULTS / f"{args.tag}.json"
