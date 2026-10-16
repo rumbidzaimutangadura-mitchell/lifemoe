@@ -56,7 +56,16 @@ class ExpertZero(nn.Module):
             nn.Linear(hidden, hidden), nn.ReLU(), nn.Dropout(dropout),
             nn.Linear(hidden, d),
         )
-        nn.init.zeros_(self.net[-1].weight)
+        # Small random, not zero. A zero output layer was the right
+        # choice when expert vectors entered the blend at their natural
+        # scale, because it stopped an untrained mapper from emitting a
+        # huge prediction. The blend now scales every expert to unit
+        # length, so that risk is gone, and an exactly zero vector is
+        # instead the singular point of the normalisation: the gradient
+        # reaching this layer blows up by one over the epsilon on the
+        # first step, which poisons Adam's second moment and leaves the
+        # expert crawling for hundreds of steps afterwards.
+        nn.init.normal_(self.net[-1].weight, std=0.01)
         nn.init.zeros_(self.net[-1].bias)
 
     def forward(self, attributes):
@@ -158,7 +167,7 @@ class ExpertFew(nn.Module):
         age = (k - 1.0 - position).clamp(min=0.0) / (k - 1.0).clamp(min=1.0)
         return torch.exp(-F.softplus(self.raw_decay) * age) * mask
 
-    def adapt(self, phi, factors, residuals, mask):
+    def adapt(self, phi, factors, residuals, mask, steps=None):
         """
         Run the inner loop. Returns the adapted vector and the support
         loss before and after, which the gate reads.
@@ -177,7 +186,7 @@ class ExpertFew(nn.Module):
 
         before = support_loss(phi)
 
-        for _ in range(self.inner_steps):
+        for _ in range(self.inner_steps if steps is None else steps):
             predicted = (factors * phi.unsqueeze(1)).sum(dim=-1)
             error = (residuals - predicted) * weights
             gradient = (factors * error.unsqueeze(-1)).sum(dim=1) \
@@ -200,11 +209,21 @@ class ExpertFew(nn.Module):
         factors = self.item_factors(support_items)
 
         if self.mode == "reptile":
-            # Detached inner loop: no gradient flows back through the
-            # adaptation, which is what makes Reptile first order.
+            # The inner loop is detached, which is what makes Reptile
+            # first order: no derivative is taken through the adaptation.
             with torch.no_grad():
                 adapted, before, after = self.adapt(
                     phi0.detach(), factors.detach(), residuals.detach(), mask)
+
+            # One further step is then taken with the graph attached.
+            # Without it the expert's item table receives no gradient at
+            # all: the query loss sees only a detached vector, the
+            # Reptile term trains the initialisation to match a vector
+            # that itself depends on a table nothing is updating, and the
+            # whole expert sits still. The bulk of the adaptation stays
+            # first order; only the last step carries a derivative.
+            adapted, _, after = self.adapt(adapted, factors, residuals, mask,
+                                           steps=1)
         else:
             adapted, before, after = self.adapt(phi0, factors, residuals, mask)
 
@@ -234,9 +253,13 @@ class ExpertWarm(nn.Module):
         E_item = mean over layers of  (A_hat A_hat^T)^l E_item^(0)
 
     where A_hat is the degree-normalised item-by-user adjacency of the
-    training split. The propagated table is recomputed between epochs and
-    held fixed within one, so a training step does not back propagate
-    through the graph.
+    training split. Propagation runs inside the forward pass while
+    training, so the base table receives gradient through the graph, as
+    in the original LightGCN. Caching the propagated table and reading
+    it detached is cheaper, but it severs the only parameter this expert
+    has from the loss and leaves it frozen at its initialisation, which
+    is indistinguishable from the expert being useless. The cached table
+    is kept for evaluation, where no gradient is wanted anyway.
 
     Aggregation weights each rated item by how far the rating departed
     from expectation, so a film rated above expectation pulls the user
@@ -253,27 +276,45 @@ class ExpertWarm(nn.Module):
         self.register_buffer("propagated", torch.zeros(n_items, d),
                              persistent=False)
         self.register_buffer("ready", torch.zeros(1), persistent=False)
+        self.adjacency = None
+        self.adjacency_t = None
 
-    @torch.no_grad()
+    def _spread(self, weight):
+        """
+        Two sparse products move one hop out to the users and back to the
+        items, which is one LightGCN layer on the item side. Sparse by
+        dense products are differentiable in the dense operand, so this
+        runs in the graph when called under grad.
+        """
+        if self.adjacency is None or self.n_layers == 0:
+            return weight
+        current = total = weight
+        for _ in range(self.n_layers):
+            current = torch.sparse.mm(
+                self.adjacency, torch.sparse.mm(self.adjacency_t, current))
+            total = total + current
+        return total / (self.n_layers + 1)
+
     def propagate(self, adjacency):
         """
         adjacency: a sparse (n_items, n_users) tensor, degree normalised.
 
-        Two sparse products move one hop out to the users and back to the
-        items, which is one LightGCN layer on the item side.
+        Stores the graph for use in the forward pass and refreshes the
+        detached table that evaluation reads.
         """
-        current = self.base.weight.detach()
-        total = current.clone()
-        for _ in range(self.n_layers):
-            current = torch.sparse.mm(
-                adjacency, torch.sparse.mm(adjacency.t(), current))
-            total = total + current
-        self.propagated = total / (self.n_layers + 1)
+        self.adjacency = adjacency
+        self.adjacency_t = adjacency.t().coalesce()
+        with torch.no_grad():
+            self.propagated = self._spread(self.base.weight.detach())
         self.ready.fill_(1.0)
 
     def forward(self, support_items, residuals, mask):
-        table = (self.propagated if self.ready.item() > 0
-                 else self.base.weight)
+        if self.training:
+            table = self._spread(self.base.weight)
+        elif self.ready.item() > 0:
+            table = self.propagated
+        else:
+            table = self.base.weight
         vectors = F.embedding(support_items, table)
 
         weighted = vectors * (residuals * mask).unsqueeze(-1)
@@ -446,10 +487,47 @@ class HeteroMoE(nn.Module):
         weights = self.gate(features) * self.active.unsqueeze(0)
         weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1e-8)
 
+        # Each expert is scaled to unit length before the blend. Their
+        # natural magnitudes differ by an order of magnitude or more, and
+        # without this the reported share is dominated by whichever
+        # expert happens to emit the largest vector rather than by which
+        # one the gate is actually relying on. The alignment layers
+        # restore whatever scale each expert needs.
+        # Smooth normalisation. F.normalize clamps the denominator, so
+        # its gradient at a zero vector scales by one over the clamp.
+        # Adding the epsilon under the square root keeps the function
+        # finite and its gradient bounded everywhere, which matters
+        # because an expert legitimately emits a zero vector whenever it
+        # has no input: E_warm at k=0, for instance.
+        def unit(x, eps=1e-6):
+            return x / torch.sqrt((x * x).sum(dim=-1, keepdim=True) + eps)
+
         aligned = torch.stack(
-            [self.align[name](vectors[name]) for name in self.use_experts],
-            dim=1)
+            [self.align[name](unit(vectors[name]))
+             for name in self.use_experts], dim=1)
         z = (aligned * weights.unsqueeze(-1)).sum(dim=1)
+
+        # Collinearity diagnostic. The gate distributes a convex weight
+        # over vectors that all live in the same latent space, so if two
+        # members emit nearly the same direction the split between them
+        # is not identifiable and the reported shares cannot be read as
+        # an attribution. This records the cosine between the aligned
+        # zero-shot and warm vectors, which is the pair most likely to
+        # overlap: demographics and the interaction graph can recover
+        # the same genre structure by different routes.
+        if "zero" in self.use_experts and "warm" in self.use_experts:
+            iz = self.use_experts.index("zero")
+            iw = self.use_experts.index("warm")
+            # Absolute value, because a signed cosine averaged over
+            # users cancels and reads near zero even when every single
+            # user shows a strong overlap. Interchangeability does not
+            # care about the sign: an expert that emits the negation of
+            # another's vector is just as redundant, the alignment layer
+            # flips it for free.
+            self.last_overlap = F.cosine_similarity(
+                aligned[:, iz], aligned[:, iw], dim=-1).abs().detach()
+        else:
+            self.last_overlap = torch.zeros(n, device=device)
 
         return z, bu, weights, adapted, initial
 

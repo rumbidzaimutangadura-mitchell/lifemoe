@@ -78,6 +78,16 @@ def parse_args():
     p.add_argument("--gcn-layers", type=int, default=3)
     p.add_argument("--latent-dim", type=int, default=64)
 
+    p.add_argument("--stage1-mode", choices=("joint", "split"),
+                   default="split",
+                   help="joint fits the zero-shot and warm experts "
+                        "together across all history lengths; split fits "
+                        "each in the regime where it is the only "
+                        "explainer, which is what stops the two "
+                        "collapsing onto the same direction")
+    p.add_argument("--warm-min-k", type=int, default=13,
+                   help="split stage one fits the warm expert on "
+                        "truncations at or above this length")
     p.add_argument("--stage1", type=int, default=40)
     p.add_argument("--stage2", type=int, default=20)
     p.add_argument("--stage3", type=int, default=15)
@@ -219,11 +229,13 @@ def evaluate(model, loader, device, n_negatives, n_items, seed, experts):
                 (squared.sum(dim=1) / counts.clamp(min=1.0)).sqrt().tolist())
 
             ws = weights.cpu().numpy()
+            ov = model.last_overlap.cpu().numpy()
             for i, k in enumerate(batch["k"].tolist()):
                 row = by_k.setdefault(
                     k, {"se": 0.0, "ae": 0.0, "n": 0.0, "hit": 0.0,
-                        "gain": 0.0, "pos": 0.0,
+                        "gain": 0.0, "pos": 0.0, "overlap": 0.0,
                         "w": np.zeros(ws.shape[1]), "rows": 0})
+                row["overlap"] += float(ov[i])
                 row["se"] += squared[i].sum().item()
                 row["ae"] += absolute[i].sum().item()
                 row["n"] += counts[i].item()
@@ -245,6 +257,7 @@ def evaluate(model, loader, device, n_negatives, n_items, seed, experts):
     for k in sorted(by_k):
         row = finish(by_k[k])
         row["blend"] = (by_k[k]["w"] / by_k[k]["rows"]).tolist()
+        row["overlap"] = by_k[k]["overlap"] / max(by_k[k]["rows"], 1)
         detail[k] = row
     return overall, detail
 
@@ -252,14 +265,16 @@ def evaluate(model, loader, device, n_negatives, n_items, seed, experts):
 def report(overall, detail, experts):
     labels = [NAMES[name] for name in experts]
     header = (f"{'k':>5}  {'RMSE':>7} {'MAE':>7} {'HR@10':>7} {'NDCG@10':>8}   "
-              + "  ".join(f"{s:>8}" for s in labels))
+              + "  ".join(f"{s:>8}" for s in labels)
+              + f"   {'cos(A,C)':>8}")
     print(header)
     print("-" * len(header))
     for k in sorted(detail):
         row = detail[k]
         shares = "  ".join(f"{w:>8.3f}" for w in row["blend"])
         print(f"{k:>5}  {row['rmse']:>7.4f} {row['mae']:>7.4f} "
-              f"{row['hr']:>7.4f} {row['ndcg']:>8.4f}   {shares}")
+              f"{row['hr']:>7.4f} {row['ndcg']:>8.4f}   {shares}"
+              f"   {row.get('overlap', 0.0):>8.3f}")
     print(f"\noverall   RMSE {overall['rmse']:.4f}   MAE {overall['mae']:.4f}"
           f"   HR@10 {overall['hr']:.4f}   NDCG@10 {overall['ndcg']:.4f}"
           f"   per-user RMSE sd {overall['per_user_sd']:.4f}")
@@ -289,7 +304,7 @@ def set_trainable(model, groups):
 
 def run_stage(name, model, loaders, device, args, epochs, groups, active,
               lr, entropy_coefficient, reptile_coefficient, train_k=None,
-              n_items=None):
+              n_items=None, regime=None):
     if epochs <= 0:
         print(f"\nstage {name}: skipped")
         return None
@@ -322,7 +337,17 @@ def run_stage(name, model, loaders, device, args, epochs, groups, active,
 
     best = {"val": float("inf"), "state": None, "epoch": -1}
     stale = 0
-    loader = loaders["train_few"] if train_k is not None else loaders["train"]
+
+    # A stage restricted to short histories is validated on short
+    # histories too. Scored over the full range, the lengths it is not
+    # being trained for dominate, validation barely moves, and early
+    # stopping fires on the first epoch regardless of what the expert is
+    # actually learning.
+    if regime is None:
+        regime = "few" if train_k is not None else None
+    suffix = f"_{regime}" if regime else ""
+    loader = loaders["train" + suffix]
+    validation = loaders["val" + suffix]
 
     for epoch in range(1, epochs + 1):
         started = time.time()
@@ -354,7 +379,7 @@ def run_stage(name, model, loaders, device, args, epochs, groups, active,
 
         if model.expert_warm is not None and "warm" in active:
             model.expert_warm.propagate(loaders["adjacency"])
-        overall, _ = evaluate(model, loaders["val"], device, args.negatives,
+        overall, _ = evaluate(model, validation, device, args.negatives,
                               n_items, args.seed, model.use_experts)
 
         flag = ""
@@ -429,6 +454,8 @@ def main():
             seed=args.seed, k_values=k_values)
 
     few_k = [k for k in K_VALUES if k <= args.few_max_k]
+    zero_k = [0]
+    warm_k = [k for k in K_VALUES if k >= args.warm_min_k]
     loaders = {
         "train": DataLoader(make(train_users, True, args.mode),
                             batch_size=args.batch_size, shuffle=True,
@@ -436,8 +463,20 @@ def main():
         "train_few": DataLoader(make(train_users, True, args.mode, few_k),
                                 batch_size=args.batch_size, shuffle=True,
                                 collate_fn=collate),
+        "train_zero": DataLoader(make(train_users, True, args.mode, zero_k),
+                                 batch_size=args.batch_size, shuffle=True,
+                                 collate_fn=collate),
+        "train_warm": DataLoader(make(train_users, True, args.mode, warm_k),
+                                 batch_size=args.batch_size, shuffle=True,
+                                 collate_fn=collate),
         "val": DataLoader(make(val_users, False, "pairs"),
                           batch_size=args.batch_size, collate_fn=collate),
+        "val_few": DataLoader(make(val_users, False, "pairs", few_k),
+                              batch_size=args.batch_size, collate_fn=collate),
+        "val_zero": DataLoader(make(val_users, False, "pairs", zero_k),
+                               batch_size=args.batch_size, collate_fn=collate),
+        "val_warm": DataLoader(make(val_users, False, "pairs", warm_k),
+                               batch_size=args.batch_size, collate_fn=collate),
         "test": DataLoader(make(test_users, False, "pairs"),
                            batch_size=args.batch_size, collate_fn=collate),
     }
@@ -464,10 +503,39 @@ def main():
     first = [e for e in ("zero", "warm") if e in experts]
     n_items = len(item_ids)
 
+    # Stage one, joint: both non-adaptive experts are summed under a
+    # near-uniform fixed blend and trained on one loss across every
+    # history length. Nothing in that objective asks them to be
+    # different, so they are free to converge on the same direction, and
+    # once they have, the gate in stage three is splitting a weight that
+    # the loss no longer cares about.
+    #
+    # Stage one, split: each expert is fitted where it is the only
+    # explainer. E_zero sees k=0 alone, where ratings do not exist, so
+    # the only thing it can learn is the attribute-to-taste map. E_warm
+    # then fits the long histories with E_zero frozen, so it is trained
+    # on what attributes have already failed to explain. That is the
+    # same logic as the truncation curriculum, applied to the members
+    # rather than to the users.
     if first:
-        run_stage("1 (zero and warm)", model, loaders, device, args,
-                  args.stage1, ["shared", "align"] + first, first,
-                  args.lr, 0.0, 0.0, n_items=n_items)
+        if args.stage1_mode == "split" and len(first) == 2:
+            run_stage("1a (zero, k=0 only)", model, loaders, device, args,
+                      args.stage1, ["shared", "align", "zero"], ["zero"],
+                      args.lr, 0.0, 0.0, n_items=n_items, regime="zero")
+            # The item table stays trainable here. It is shared
+            # infrastructure rather than a member, and freezing it at
+            # what k=0 alone could learn would handicap the warm expert
+            # for reasons that have nothing to do with the graph. Stage
+            # four re-tunes everything jointly, so any drift away from
+            # what E_zero needs is recoverable.
+            run_stage("1b (warm, long histories)", model, loaders, device,
+                      args, args.stage1, ["shared", "align", "warm"],
+                      ["warm"], args.lr, 0.0, 0.0, n_items=n_items,
+                      regime="warm")
+        else:
+            run_stage("1 (zero and warm)", model, loaders, device, args,
+                      args.stage1, ["shared", "align"] + first, first,
+                      args.lr, 0.0, 0.0, n_items=n_items)
 
     if "few" in experts:
         run_stage("2 (few shot, meta-trained)", model, loaders, device, args,
