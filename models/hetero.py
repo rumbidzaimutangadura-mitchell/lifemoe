@@ -1,0 +1,493 @@
+"""
+Heterogeneous mixture of experts.
+
+Three experts, each given an inductive bias suited to one stage of the
+user lifecycle, combined by a learned gate.
+
+    E_zero   content mapper over the registration record. The only thing
+             available before any rating exists.
+
+    E_few    meta-learned adaptation. A user-specific vector is
+             initialised from a meta-learned starting point and refined
+             by a few gradient steps on the support set. Reptile and
+             first-order MAML are both available and are directly
+             comparable, since they differ only in how the outer update
+             is formed.
+
+    E_warm   inductive graph propagation in the LightGCN style. Item
+             embeddings are propagated over the training interaction
+             graph, and a user vector is aggregated from the items they
+             have rated. Aggregating rather than storing is what lets a
+             user absent from the graph be served at all.
+
+The gate reads the lifecycle state together with two signals the experts
+themselves produce: how much the few-shot expert improved during its
+inner loop, and how far the zero-shot and warm experts disagree.
+
+This module is independent of lifemoe.py. The two-expert framework and
+its results are untouched.
+"""
+
+import math
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+# ----------------------------------------------------------------------
+# E_zero
+# ----------------------------------------------------------------------
+
+class ExpertZero(nn.Module):
+    """
+    Content mapper.
+
+    The registration record is one-hot encoded and mapped into the item
+    space, so training places a user where people with similar records
+    sit. Nothing user-specific is stored, so a user seen for the first
+    time at prediction is handled exactly like one seen in training.
+    """
+
+    def __init__(self, n_attributes, d, hidden=256, dropout=0.1):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(n_attributes, hidden), nn.ReLU(), nn.Dropout(dropout),
+            nn.Linear(hidden, hidden), nn.ReLU(), nn.Dropout(dropout),
+            nn.Linear(hidden, d),
+        )
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, attributes):
+        return self.net(attributes)
+
+
+# ----------------------------------------------------------------------
+# E_few
+# ----------------------------------------------------------------------
+
+class ExpertFew(nn.Module):
+    """
+    Meta-learned adaptation.
+
+    Each user at each truncation is a task. The adapted quantity is the
+    user vector phi, initialised at phi_0 = g(attributes) and refined by
+    `inner_steps` gradient steps on the support set:
+
+        err_j   = r_uj - ( mu + b_u + b_j + phi . x_j )
+        phi    <- phi + alpha * (2/n) * sum_j err_j x_j
+
+    The inner objective is least squares in phi, so its gradient is
+    available in closed form. No autograd is needed inside the loop,
+    every user in a batch adapts at once, and the step is exact.
+
+    Early stopping is the point. Run to convergence this would reach the
+    ordinary least squares solution; stopped after a few steps from a
+    meta-learned start it stays near an initialisation that training has
+    shaped to be a good place to begin. That is the inductive bias MAML
+    and Reptile are built around.
+
+    Two outer updates are available and differ only here:
+
+      reptile  the inner loop is detached and g is trained to emit the
+               adapted vector directly, which is the function-space form
+               of theta <- theta + beta (theta' - theta). First order by
+               construction, so no second derivatives are taken.
+
+      fomaml   the inner steps are differentiated through, so the query
+               loss shapes g and the item table through the adaptation
+               path. Still first order, since the closed-form step means
+               no Hessian is formed.
+
+    Running both gives a measured comparison on this data, which is worth
+    more than citing a comparison from elsewhere.
+    """
+
+    def __init__(self, n_items, n_attributes, d, hidden=256, dropout=0.1,
+                 inner_steps=5, inner_lr=0.5, mode="reptile", decay=0.5):
+        super().__init__()
+        self.inner_steps = int(inner_steps)
+        self.inner_lr = float(inner_lr)
+        self.mode = mode
+        self.d = d
+
+        # How fast the inner loop forgets. The support arrives in
+        # chronological order, so a rating's position in it is its age,
+        # and this weights recent ratings above older ones during
+        # adaptation.
+        #
+        # This is also what keeps the expert distinct. E_warm sums over
+        # the rated items and is therefore permutation invariant: two
+        # users who gave the same ratings in a different order map to
+        # the same vector. A decaying inner loop maps them to different
+        # ones, so the two experts cannot be substituted for each other
+        # however the gate is trained.
+        #
+        # The decay is learned. If training drives it to zero the expert
+        # has chosen to be time blind, which collapses that distinction,
+        # so the fitted value is reported at the end of a run rather than
+        # left unexamined.
+        self.raw_decay = nn.Parameter(torch.tensor(float(decay)))
+
+        # The meta-learned initialisation.
+        self.init_net = nn.Sequential(
+            nn.Linear(n_attributes, hidden), nn.ReLU(), nn.Dropout(dropout),
+            nn.Linear(hidden, d),
+        )
+        nn.init.zeros_(self.init_net[-1].weight)
+        nn.init.zeros_(self.init_net[-1].bias)
+
+        # This expert's own item table, separate from the scoring table.
+        self.item_factors = nn.Embedding(n_items, d)
+        nn.init.normal_(self.item_factors.weight, std=0.01)
+
+    def recency_weights(self, mask):
+        """
+        One weight per rated item, falling off with age.
+
+        The support is in chronological order, so position zero is the
+        oldest rating and position k-1 the most recent. Age is scaled by
+        the length of the history, so the shape of the decay does not
+        change simply because a user has rated more films.
+        """
+        length = mask.shape[1]
+        position = torch.arange(length, device=mask.device,
+                                dtype=mask.dtype).unsqueeze(0)
+        k = mask.sum(dim=1, keepdim=True)
+        age = (k - 1.0 - position).clamp(min=0.0) / (k - 1.0).clamp(min=1.0)
+        return torch.exp(-F.softplus(self.raw_decay) * age) * mask
+
+    def adapt(self, phi, factors, residuals, mask):
+        """
+        Run the inner loop. Returns the adapted vector and the support
+        loss before and after, which the gate reads.
+
+        factors    (B, L, d)
+        residuals  (B, L)  rating minus the baseline expectation
+        mask       (B, L)
+        """
+        weights = self.recency_weights(mask)
+        total = weights.sum(dim=1, keepdim=True).clamp(min=1e-6)
+
+        def support_loss(v):
+            predicted = (factors * v.unsqueeze(1)).sum(dim=-1)
+            return ((((residuals - predicted) ** 2) * weights).sum(
+                dim=1, keepdim=True) / total)
+
+        before = support_loss(phi)
+
+        for _ in range(self.inner_steps):
+            predicted = (factors * phi.unsqueeze(1)).sum(dim=-1)
+            error = (residuals - predicted) * weights
+            gradient = (factors * error.unsqueeze(-1)).sum(dim=1) \
+                * (2.0 / total)
+            phi = phi + self.inner_lr * gradient
+
+        after = support_loss(phi)
+        return phi, before, after
+
+    def forward(self, support_items, residuals, mask, attributes):
+        """
+        Returns
+          z       (B, d) the adapted user vector
+          phi0    (B, d) the initialisation, kept for the Reptile loss
+          gain    (B, 1) how far the support loss fell during adaptation
+        """
+        has_history = (mask.sum(dim=1, keepdim=True) > 0).float()
+
+        phi0 = self.init_net(attributes)
+        factors = self.item_factors(support_items)
+
+        if self.mode == "reptile":
+            # Detached inner loop: no gradient flows back through the
+            # adaptation, which is what makes Reptile first order.
+            with torch.no_grad():
+                adapted, before, after = self.adapt(
+                    phi0.detach(), factors.detach(), residuals.detach(), mask)
+        else:
+            adapted, before, after = self.adapt(phi0, factors, residuals, mask)
+
+        z = torch.where(has_history > 0, adapted, phi0)
+        gain = (before - after).clamp(min=0.0) * has_history
+        return z, phi0, gain
+
+
+# ----------------------------------------------------------------------
+# E_warm
+# ----------------------------------------------------------------------
+
+class ExpertWarm(nn.Module):
+    """
+    Inductive graph propagation, LightGCN style.
+
+    LightGCN as published stores an embedding for every user in the
+    graph, which a user absent from training does not have. That is the
+    exact failure this work is about, so the user side is made inductive:
+    only item embeddings are propagated and stored, and a user vector is
+    aggregated from the items they have rated, at prediction time, with
+    no training required.
+
+    Propagation alternates the two sides of the bipartite graph with
+    symmetric normalisation, and the layers are averaged:
+
+        E_item = mean over layers of  (A_hat A_hat^T)^l E_item^(0)
+
+    where A_hat is the degree-normalised item-by-user adjacency of the
+    training split. The propagated table is recomputed between epochs and
+    held fixed within one, so a training step does not back propagate
+    through the graph.
+
+    Aggregation weights each rated item by how far the rating departed
+    from expectation, so a film rated above expectation pulls the user
+    towards it and one rated below pushes away. LightGCN was built for
+    implicit feedback where that distinction does not exist; keeping it
+    is what makes the expert usable under a rating metric.
+    """
+
+    def __init__(self, n_items, d, n_layers=3):
+        super().__init__()
+        self.n_layers = int(n_layers)
+        self.base = nn.Embedding(n_items, d)
+        nn.init.normal_(self.base.weight, std=0.01)
+        self.register_buffer("propagated", torch.zeros(n_items, d),
+                             persistent=False)
+        self.register_buffer("ready", torch.zeros(1), persistent=False)
+
+    @torch.no_grad()
+    def propagate(self, adjacency):
+        """
+        adjacency: a sparse (n_items, n_users) tensor, degree normalised.
+
+        Two sparse products move one hop out to the users and back to the
+        items, which is one LightGCN layer on the item side.
+        """
+        current = self.base.weight.detach()
+        total = current.clone()
+        for _ in range(self.n_layers):
+            current = torch.sparse.mm(
+                adjacency, torch.sparse.mm(adjacency.t(), current))
+            total = total + current
+        self.propagated = total / (self.n_layers + 1)
+        self.ready.fill_(1.0)
+
+    def forward(self, support_items, residuals, mask):
+        table = (self.propagated if self.ready.item() > 0
+                 else self.base.weight)
+        vectors = F.embedding(support_items, table)
+
+        weighted = vectors * (residuals * mask).unsqueeze(-1)
+        k = mask.sum(dim=1, keepdim=True)
+        z = weighted.sum(dim=1) / k.clamp(min=1.0).sqrt()
+        return z * (k > 0).float()
+
+
+# ----------------------------------------------------------------------
+# The gate
+# ----------------------------------------------------------------------
+
+class Gate(nn.Module):
+    """
+    Softmax gating over the three experts.
+
+    The input is the lifecycle state together with two signals the
+    experts produce about themselves: how far the few-shot expert's
+    support loss fell during its inner loop, and how far the zero-shot
+    and warm vectors disagree. A fast adaptation is evidence that the
+    few-shot expert has found something, which is precisely the condition
+    under which it should be trusted.
+
+    The last layer starts small but not at zero. Zero would make the gate
+    exactly uniform at the start, which is desirable, but it also makes
+    the gradient reaching every earlier layer exactly zero, since that
+    gradient is the last layer's weights times the error. The hidden
+    layers would then never learn and the gate could only ever emit a
+    constant, which is indistinguishable from the experts being
+    interchangeable and is far harder to diagnose. A small random
+    initialisation keeps the gate near uniform while letting the whole
+    network receive gradient from the first step.
+    """
+
+    def __init__(self, n_features=6, n_experts=3, hidden=32, temperature=1.0):
+        super().__init__()
+        self.temperature = float(temperature)
+        self.net = nn.Sequential(
+            nn.Linear(n_features, hidden), nn.ReLU(),
+            nn.Linear(hidden, n_experts),
+        )
+        nn.init.normal_(self.net[-1].weight, std=0.01)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, features):
+        return F.softmax(self.net(features) / self.temperature, dim=-1)
+
+
+def entropy(weights, eps=1e-8):
+    return -(weights * (weights + eps).log()).sum(dim=-1)
+
+
+# ----------------------------------------------------------------------
+# The framework
+# ----------------------------------------------------------------------
+
+class HeteroMoE(nn.Module):
+
+    def __init__(self, n_items, n_attributes, item_vectors, mu,
+                 latent_dim=None, hidden=256, dropout=0.1,
+                 use_experts=("zero", "few", "warm"),
+                 inner_steps=5, inner_lr=0.5, meta="reptile", decay=0.5,
+                 gcn_layers=3, temperature=1.0, bias_shrinkage=5.0):
+        super().__init__()
+
+        raw = torch.as_tensor(item_vectors, dtype=torch.float32)
+        d = raw.shape[1] if latent_dim is None else int(latent_dim)
+        self.d = d
+        self.use_experts = tuple(use_experts)
+        self.bias_shrinkage = float(bias_shrinkage)
+
+        if latent_dim is None:
+            table = raw.clone()
+        else:
+            centred = raw - raw.mean(dim=0, keepdim=True)
+            _, _, components = torch.pca_lowrank(
+                centred, q=min(d + 8, raw.shape[1]))
+            table = centred @ components[:, :d]
+            table = table / table.norm(dim=1, keepdim=True).clamp(min=1e-8)
+
+        self.item_table = nn.Embedding.from_pretrained(table, freeze=False)
+        self.item_bias = nn.Embedding(n_items, 1)
+        nn.init.zeros_(self.item_bias.weight)
+        self.register_buffer("mu", torch.tensor(float(mu)))
+
+        self.expert_zero = (ExpertZero(n_attributes, d, hidden, dropout)
+                            if "zero" in self.use_experts else None)
+        self.expert_few = (ExpertFew(n_items, n_attributes, d, hidden,
+                                     dropout, inner_steps, inner_lr, meta,
+                                     decay)
+                           if "few" in self.use_experts else None)
+        self.expert_warm = (ExpertWarm(n_items, d, gcn_layers)
+                            if "warm" in self.use_experts else None)
+
+        self.n_experts = len(self.use_experts)
+        self.gate = Gate(n_features=6, n_experts=self.n_experts,
+                         temperature=temperature)
+
+        # Each expert lives in its own space, so a projection brings it
+        # into the scoring space. Identity at initialisation, so nothing
+        # is distorted before training has an opinion.
+        self.align = nn.ModuleDict({
+            name: nn.Linear(d, d, bias=False) for name in self.use_experts
+        })
+        for layer in self.align.values():
+            nn.init.eye_(layer.weight)
+
+        # Which experts take part in the blend. Staged training switches
+        # these on in turn, so each expert is fitted where it is meant to
+        # operate before any of them compete for the gate's attention.
+        self.register_buffer("active", torch.ones(self.n_experts),
+                             persistent=False)
+
+    def set_active(self, names):
+        mask = torch.tensor(
+            [1.0 if name in names else 0.0 for name in self.use_experts],
+            device=self.active.device)
+        self.active = mask
+
+    # ------------------------------------------------------------------
+
+    def user_bias(self, support_items, support_ratings, mask):
+        item_b = self.item_bias(support_items).squeeze(-1)
+        residual = (support_ratings - self.mu - item_b) * mask
+        k = mask.sum(dim=1, keepdim=True)
+        return residual.sum(dim=1, keepdim=True) / (k + self.bias_shrinkage)
+
+    def residuals(self, support_items, support_ratings, mask, bu):
+        item_b = self.item_bias(support_items).squeeze(-1)
+        return (support_ratings - self.mu - bu - item_b) * mask
+
+    def user_vector(self, batch):
+        """
+        Returns the blended user vector, the user bias, the gate weights,
+        and the Reptile auxiliary pair for the few-shot expert.
+        """
+        support_items = batch["support_items"]
+        mask = batch["support_mask"]
+        n = support_items.shape[0]
+        device = support_items.device
+
+        bu = self.user_bias(support_items, batch["support_ratings"], mask)
+        res = self.residuals(support_items, batch["support_ratings"], mask, bu)
+
+        vectors, gain = {}, torch.zeros(n, 1, device=device)
+        adapted = initial = None
+
+        if self.expert_zero is not None:
+            vectors["zero"] = self.expert_zero(batch["attributes"])
+
+        if self.expert_few is not None:
+            adapted, initial, gain = self.expert_few(
+                support_items, res, mask, batch["attributes"])
+            vectors["few"] = adapted
+
+        if self.expert_warm is not None:
+            vectors["warm"] = self.expert_warm(support_items, res, mask)
+
+        # Disagreement between the two non-adaptive experts, which says
+        # whether the registration record and the ratings point the same
+        # way. Zero when either is absent.
+        if "zero" in vectors and "warm" in vectors:
+            disagreement = 1.0 - F.cosine_similarity(
+                vectors["zero"], vectors["warm"], dim=-1).unsqueeze(-1)
+        else:
+            disagreement = torch.zeros(n, 1, device=device)
+
+        features = torch.cat(
+            [batch["state"], gain.detach(), disagreement.detach()], dim=-1)
+        weights = self.gate(features) * self.active.unsqueeze(0)
+        weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+
+        aligned = torch.stack(
+            [self.align[name](vectors[name]) for name in self.use_experts],
+            dim=1)
+        z = (aligned * weights.unsqueeze(-1)).sum(dim=1)
+
+        return z, bu, weights, adapted, initial
+
+    def score(self, z, bu, items):
+        e = self.item_table(items)
+        item_b = self.item_bias(items).squeeze(-1)
+        return self.mu + bu + item_b + (e * z.unsqueeze(1)).sum(dim=-1)
+
+    def forward(self, batch):
+        z, bu, weights, adapted, initial = self.user_vector(batch)
+        return self.score(z, bu, batch["query_items"]), weights, adapted, initial
+
+
+def loss_function(predictions, targets, mask, weights=None,
+                  entropy_coefficient=0.0, adapted=None, initial=None,
+                  reptile_coefficient=0.0):
+    """
+    Squared error, plus two terms that are zero unless switched on.
+
+    The entropy reward keeps the gate's weights spread during early
+    training so that no expert is shut out before it has had a chance to
+    become useful, and is annealed away once they have.
+
+    The Reptile term trains the initialisation to emit what adaptation
+    produced. In function space that is theta <- theta + beta (theta' -
+    theta): the initialisation moves towards the adapted parameters
+    rather than towards the task loss directly, which is what makes it
+    Reptile rather than MAML.
+    """
+    error = ((predictions - targets) ** 2) * mask
+    mse = error.sum() / mask.sum().clamp(min=1.0)
+    total = mse
+
+    if entropy_coefficient > 0.0 and weights is not None:
+        total = total - entropy_coefficient * entropy(weights).mean()
+
+    if reptile_coefficient > 0.0 and adapted is not None and initial is not None:
+        total = total + reptile_coefficient * \
+            ((initial - adapted.detach()) ** 2).mean()
+
+    return total, mse
