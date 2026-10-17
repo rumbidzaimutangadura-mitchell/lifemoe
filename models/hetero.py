@@ -125,12 +125,13 @@ class ExpertFew(nn.Module):
 
     def __init__(self, n_items, n_attributes, d, hidden=256, dropout=0.1,
                  inner_steps=5, inner_lr=0.5, mode="reptile", decay=0.5,
-                 prior="global", ridge=0.0):
+                 prior="global", ridge=0.0, window=8):
         super().__init__()
         self.inner_steps = int(inner_steps)
         self.inner_lr = float(inner_lr)
         self.mode = mode
         self.prior = prior
+        self.window = int(window)
         self.d = d
 
         # How fast the inner loop forgets. The support arrives in
@@ -241,6 +242,29 @@ class ExpertFew(nn.Module):
         after = support_loss(phi)
         return phi, before, after
 
+    def recent_only(self, mask):
+        """
+        Keep only the most recent `window` ratings.
+
+        This is what makes the expert few-shot by construction rather
+        than by training schedule. Least squares on a user vector works
+        just as well with eighty ratings as with one, so an expert that
+        is merely trained on short histories is still a competent
+        warm-start model at test time and will keep taking gate weight
+        there. Restricting what it may read removes that: at eighty
+        ratings it sees eight while E_warm sees all eighty and the
+        graph, so E_warm is strictly better informed and must win.
+        """
+        if self.window <= 0:
+            return mask
+        length = mask.shape[1]
+        position = torch.arange(length, device=mask.device,
+                                dtype=mask.dtype).unsqueeze(0)
+        k = mask.sum(dim=1, keepdim=True)
+        age = k - 1.0 - position
+        keep = ((age >= 0) & (age < float(self.window))).to(mask.dtype)
+        return keep * mask
+
     def forward(self, support_items, residuals, mask, attributes):
         """
         Returns
@@ -248,6 +272,7 @@ class ExpertFew(nn.Module):
           phi0    (B, d) the initialisation, kept for the Reptile loss
           gain    (B, 1) how far the support loss fell during adaptation
         """
+        mask = self.recent_only(mask)
         has_history = (mask.sum(dim=1, keepdim=True) > 0).float()
 
         if self.prior == "attributes":
@@ -410,8 +435,24 @@ class Gate(nn.Module):
         nn.init.normal_(self.net[-1].weight, std=0.01)
         nn.init.zeros_(self.net[-1].bias)
 
-    def forward(self, features):
-        return F.softmax(self.net(features) / self.temperature, dim=-1)
+    def logits(self, features):
+        return self.net(features) / self.temperature
+
+    def forward(self, features, prior=None):
+        """
+        prior: (n, n_experts) added to the logits before the softmax.
+
+        A prior added here shifts the gate's preference without ever
+        closing a door. Every expert keeps a non-zero weight, the
+        weights still sum to one, and the gate can still override the
+        prior wherever the data says it should, which a hard mask
+        cannot. Set the prior to zero and this is an ordinary softmax
+        gate.
+        """
+        z = self.logits(features)
+        if prior is not None:
+            z = z + prior
+        return F.softmax(z, dim=-1)
 
 
 def entropy(weights, eps=1e-8):
@@ -429,7 +470,8 @@ class HeteroMoE(nn.Module):
                  use_experts=("zero", "few", "warm"),
                  inner_steps=5, inner_lr=0.5, meta="reptile", decay=0.5,
                  gcn_layers=3, temperature=1.0, bias_shrinkage=5.0,
-                 few_prior="global", few_ridge=0.0):
+                 few_prior="global", few_ridge=0.0, few_window=8,
+                 band_strength=2.0, band_few_max=8):
         super().__init__()
 
         raw = torch.as_tensor(item_vectors, dtype=torch.float32)
@@ -456,11 +498,14 @@ class HeteroMoE(nn.Module):
                             if "zero" in self.use_experts else None)
         self.expert_few = (ExpertFew(n_items, n_attributes, d, hidden,
                                      dropout, inner_steps, inner_lr, meta,
-                                     decay, few_prior, few_ridge)
+                                     decay, few_prior, few_ridge,
+                                     few_window)
                            if "few" in self.use_experts else None)
         self.expert_warm = (ExpertWarm(n_items, d, gcn_layers)
                             if "warm" in self.use_experts else None)
 
+        self.band_strength = float(band_strength)
+        self.band_few_max = int(band_few_max)
         self.n_experts = len(self.use_experts)
         self.gate = Gate(n_features=6, n_experts=self.n_experts,
                          temperature=temperature)
@@ -536,7 +581,12 @@ class HeteroMoE(nn.Module):
 
         features = torch.cat(
             [batch["state"], gain.detach(), disagreement.detach()], dim=-1)
-        weights = self.gate(features) * self.active.unsqueeze(0)
+        weights = self.gate(features, prior=self.band_prior(batch))
+
+        # Ablations only. An expert switched off is removed from the
+        # mixture entirely, which is a different thing from an expert
+        # the gate has learned not to favour.
+        weights = weights * self.active.unsqueeze(0)
         weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1e-8)
 
         # Each expert is scaled to unit length before the blend. Their
@@ -585,6 +635,45 @@ class HeteroMoE(nn.Module):
             self.last_overlap = torch.zeros(n, device=device)
 
         return z, bu, weights, adapted, initial
+
+    def band_prior(self, batch):
+        """
+        A soft preference for the expert that owns each stage.
+
+        Each expert is given a bonus of `band_strength` on its own
+        logit inside its band and nothing outside it:
+
+            E_zero   k = 0                 the registration record is
+                                           the only thing that exists
+            E_few    1 <= k <= band_few_max
+            E_warm   k >  band_few_max
+
+        Because this is added to the logits rather than multiplied into
+        the probabilities, the result is still a softmax: every expert
+        keeps a non-zero share, the shares sum to one, and the gate can
+        overrule the prior anywhere the loss says it should. A bonus of
+        b makes the owning expert exp(b) times more likely before the
+        gate's own opinion is taken into account, so with the default
+        the prior is firm but not absolute.
+
+        band_strength of zero removes the prior and leaves an ordinary
+        learned softmax gate, which is the comparison row.
+        """
+        n = batch["k"].shape[0]
+        device = self.active.device
+        if self.band_strength == 0.0:
+            return torch.zeros(n, self.n_experts, device=device)
+
+        k = batch["k"].to(self.active.dtype).unsqueeze(-1)
+        bands = {
+            "zero": (k == 0),
+            "few": (k >= 1) & (k <= self.band_few_max),
+            "warm": k > self.band_few_max,
+        }
+        prior = torch.cat(
+            [bands[name].to(self.active.dtype) for name in self.use_experts],
+            dim=-1)
+        return prior * self.band_strength
 
     def score(self, z, bu, items):
         e = self.item_table(items)

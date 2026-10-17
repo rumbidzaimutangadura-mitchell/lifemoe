@@ -78,6 +78,21 @@ def parse_args():
     p.add_argument("--gcn-layers", type=int, default=3)
     p.add_argument("--latent-dim", type=int, default=64)
 
+    p.add_argument("--band-strength", type=float, default=2.0,
+                   help="softmax logit bonus given to the expert that "
+                        "owns each lifecycle stage: E_zero at k=0, "
+                        "E_few from 1 to --band-few-max, E_warm above "
+                        "that. The gate stays a softmax and can "
+                        "overrule the prior; 0 removes it entirely and "
+                        "is the comparison row")
+    p.add_argument("--band-few-max", type=int, default=8,
+                   help="last truncation length that belongs to the "
+                        "few-shot expert under banded routing")
+    p.add_argument("--few-window", type=int, default=8,
+                   help="the few-shot expert reads only this many of "
+                        "the most recent ratings, which is what makes "
+                        "it few-shot by construction. 0 removes the "
+                        "limit")
     p.add_argument("--few-prior", choices=("global", "attributes"),
                    default="global",
                    help="what the few-shot expert starts from. global is "
@@ -510,6 +525,8 @@ def main():
         gcn_layers=args.gcn_layers, temperature=args.temperature,
         bias_shrinkage=args.bias_shrinkage,
         few_prior=args.few_prior, few_ridge=args.few_ridge,
+        few_window=args.few_window, band_strength=args.band_strength,
+        band_few_max=args.band_few_max,
     ).to(device)
 
     print(f"\ntrainable parameters: "
