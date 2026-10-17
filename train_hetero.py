@@ -78,6 +78,19 @@ def parse_args():
     p.add_argument("--gcn-layers", type=int, default=3)
     p.add_argument("--latent-dim", type=int, default=64)
 
+    p.add_argument("--few-prior", choices=("global", "attributes"),
+                   default="global",
+                   help="what the few-shot expert starts from. global is "
+                        "one learned vector, so the expert reads ratings "
+                        "only. attributes maps the registration record to "
+                        "a starting point, which makes the expert a "
+                        "superset of E_zero and lets it absorb E_zero's "
+                        "share of the gate")
+    p.add_argument("--few-ridge", type=float, default=0.0,
+                   help="pre-softplus pull back towards the "
+                        "initialisation during adaptation, divided by the "
+                        "effective support count. Lower is weaker; -6 is "
+                        "effectively off")
     p.add_argument("--stage1-mode", choices=("joint", "split"),
                    default="split",
                    help="joint fits the zero-shot and warm experts "
@@ -326,7 +339,7 @@ def run_stage(name, model, loaders, device, args, epochs, groups, active,
     # towards zero, and the gate degenerates into a constant that looks
     # exactly like the experts being interchangeable.
     no_decay = ("bias", "item_bias", "log_temperature", "gate.", "raw_decay",
-                "log_gain")
+                "log_gain", "raw_ridge", "phi0")
     decayed, plain = [], []
     for n, p in model.named_parameters():
         if not p.requires_grad:
@@ -496,6 +509,7 @@ def main():
         decay=args.decay,
         gcn_layers=args.gcn_layers, temperature=args.temperature,
         bias_shrinkage=args.bias_shrinkage,
+        few_prior=args.few_prior, few_ridge=args.few_ridge,
     ).to(device)
 
     print(f"\ntrainable parameters: "
@@ -585,7 +599,7 @@ def main():
     owner = {"zero": model.expert_zero, "few": model.expert_few,
              "warm": model.expert_warm}
     gains = "   ".join(
-        f"{NAMES[n]} {float(owner[n].log_gain.exp()):.3f}"
+        f"{NAMES[n]} {float(owner[n].log_gain.detach().exp()):.3f}"
         for n in model.use_experts if owner[n] is not None)
     print(f"fitted output gains: {gains}")
     if spread < 0.01:

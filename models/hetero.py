@@ -124,11 +124,13 @@ class ExpertFew(nn.Module):
     """
 
     def __init__(self, n_items, n_attributes, d, hidden=256, dropout=0.1,
-                 inner_steps=5, inner_lr=0.5, mode="reptile", decay=0.5):
+                 inner_steps=5, inner_lr=0.5, mode="reptile", decay=0.5,
+                 prior="global", ridge=0.0):
         super().__init__()
         self.inner_steps = int(inner_steps)
         self.inner_lr = float(inner_lr)
         self.mode = mode
+        self.prior = prior
         self.d = d
 
         # How fast the inner loop forgets. The support arrives in
@@ -150,13 +152,42 @@ class ExpertFew(nn.Module):
         self.raw_decay = nn.Parameter(torch.tensor(float(decay)))
         self.log_gain = nn.Parameter(torch.zeros(1))
 
+        # Strength of the pull back towards the initialisation during
+        # the inner loop. The data term is averaged over the support, so
+        # its scale does not change with history length, and the pull is
+        # therefore divided by the effective count: at one rating the
+        # prior and the data are comparable, at eighty the data wins.
+        # Without it a single rating moves the vector as far as eighty
+        # do, which is why adaptation at k of one to three was ending up
+        # worse than attributes alone.
+        self.raw_ridge = nn.Parameter(torch.tensor(float(ridge)))
+
         # The meta-learned initialisation.
-        self.init_net = nn.Sequential(
-            nn.Linear(n_attributes, hidden), nn.ReLU(), nn.Dropout(dropout),
-            nn.Linear(hidden, d),
-        )
-        nn.init.zeros_(self.init_net[-1].weight)
-        nn.init.zeros_(self.init_net[-1].bias)
+        #
+        # "global" is one learned vector shared by every user, so this
+        # expert reads ratings and nothing else. "attributes" maps the
+        # registration record to a starting point in the style of MeLU
+        # and MetaEmb.
+        #
+        # The choice decides whether E_zero can exist. Under
+        # "attributes" the initialisation is itself a content mapper, so
+        # at k=0, where the inner loop has nothing to adapt on, this
+        # expert computes the same function as E_zero from the same
+        # input, and at every k above zero it computes that function
+        # plus an adaptation. E_zero then distinguishes no two users
+        # that this expert cannot, which is exactly the condition under
+        # which a member cannot earn its place, and a gate trained on
+        # the pair will discard E_zero. Under "global" the two read
+        # disjoint inputs and the mixture has three genuine members.
+        if prior == "attributes":
+            self.init_net = nn.Sequential(
+                nn.Linear(n_attributes, hidden), nn.ReLU(),
+                nn.Dropout(dropout), nn.Linear(hidden, d),
+            )
+            nn.init.normal_(self.init_net[-1].weight, std=0.01)
+            nn.init.zeros_(self.init_net[-1].bias)
+        else:
+            self.phi0 = nn.Parameter(torch.randn(1, d) * 0.01)
 
         # This expert's own item table, separate from the scoring table.
         self.item_factors = nn.Embedding(n_items, d)
@@ -178,7 +209,7 @@ class ExpertFew(nn.Module):
         age = (k - 1.0 - position).clamp(min=0.0) / (k - 1.0).clamp(min=1.0)
         return torch.exp(-F.softplus(self.raw_decay) * age) * mask
 
-    def adapt(self, phi, factors, residuals, mask, steps=None):
+    def adapt(self, phi, factors, residuals, mask, steps=None, anchor=None):
         """
         Run the inner loop. Returns the adapted vector and the support
         loss before and after, which the gate reads.
@@ -196,12 +227,15 @@ class ExpertFew(nn.Module):
                 dim=1, keepdim=True) / total)
 
         before = support_loss(phi)
+        if anchor is None:
+            anchor = phi
+        ridge = F.softplus(self.raw_ridge) / total.clamp(min=1.0)
 
         for _ in range(self.inner_steps if steps is None else steps):
             predicted = (factors * phi.unsqueeze(1)).sum(dim=-1)
             error = (residuals - predicted) * weights
             gradient = (factors * error.unsqueeze(-1)).sum(dim=1) \
-                * (2.0 / total)
+                * (2.0 / total) - ridge * (phi - anchor)
             phi = phi + self.inner_lr * gradient
 
         after = support_loss(phi)
@@ -216,7 +250,10 @@ class ExpertFew(nn.Module):
         """
         has_history = (mask.sum(dim=1, keepdim=True) > 0).float()
 
-        phi0 = self.init_net(attributes)
+        if self.prior == "attributes":
+            phi0 = self.init_net(attributes)
+        else:
+            phi0 = self.phi0.expand(attributes.shape[0], -1)
         factors = self.item_factors(support_items)
 
         if self.mode == "reptile":
@@ -224,7 +261,8 @@ class ExpertFew(nn.Module):
             # first order: no derivative is taken through the adaptation.
             with torch.no_grad():
                 adapted, before, after = self.adapt(
-                    phi0.detach(), factors.detach(), residuals.detach(), mask)
+                    phi0.detach(), factors.detach(), residuals.detach(), mask,
+                    anchor=phi0.detach())
 
             # One further step is then taken with the graph attached.
             # Without it the expert's item table receives no gradient at
@@ -234,9 +272,10 @@ class ExpertFew(nn.Module):
             # whole expert sits still. The bulk of the adaptation stays
             # first order; only the last step carries a derivative.
             adapted, _, after = self.adapt(adapted, factors, residuals, mask,
-                                           steps=1)
+                                           steps=1, anchor=phi0)
         else:
-            adapted, before, after = self.adapt(phi0, factors, residuals, mask)
+            adapted, before, after = self.adapt(phi0, factors, residuals,
+                                                mask, anchor=phi0)
 
         z = torch.where(has_history > 0, adapted, phi0)
         gain = (before - after).clamp(min=0.0) * has_history
@@ -389,7 +428,8 @@ class HeteroMoE(nn.Module):
                  latent_dim=None, hidden=256, dropout=0.1,
                  use_experts=("zero", "few", "warm"),
                  inner_steps=5, inner_lr=0.5, meta="reptile", decay=0.5,
-                 gcn_layers=3, temperature=1.0, bias_shrinkage=5.0):
+                 gcn_layers=3, temperature=1.0, bias_shrinkage=5.0,
+                 few_prior="global", few_ridge=0.0):
         super().__init__()
 
         raw = torch.as_tensor(item_vectors, dtype=torch.float32)
@@ -416,7 +456,7 @@ class HeteroMoE(nn.Module):
                             if "zero" in self.use_experts else None)
         self.expert_few = (ExpertFew(n_items, n_attributes, d, hidden,
                                      dropout, inner_steps, inner_lr, meta,
-                                     decay)
+                                     decay, few_prior, few_ridge)
                            if "few" in self.use_experts else None)
         self.expert_warm = (ExpertWarm(n_items, d, gcn_layers)
                             if "warm" in self.use_experts else None)
