@@ -325,7 +325,8 @@ def run_stage(name, model, loaders, device, args, epochs, groups, active,
     # close to each other. Decay then wins, the first layer collapses
     # towards zero, and the gate degenerates into a constant that looks
     # exactly like the experts being interchangeable.
-    no_decay = ("bias", "item_bias", "log_temperature", "gate.", "raw_decay")
+    no_decay = ("bias", "item_bias", "log_temperature", "gate.", "raw_decay",
+                "log_gain")
     decayed, plain = [], []
     for n, p in model.named_parameters():
         if not p.requires_grad:
@@ -538,8 +539,12 @@ def main():
                       args.lr, 0.0, 0.0, n_items=n_items)
 
     if "few" in experts:
+        # "align" is included for the same reason it was in stages 1a
+        # and 1b. Only the active expert's alignment layer receives
+        # gradient, because the others enter the blend at weight zero,
+        # so this cannot disturb what the earlier stages fitted.
         run_stage("2 (few shot, meta-trained)", model, loaders, device, args,
-                  args.stage2, ["few"], ["few"], args.lr, 0.0,
+                  args.stage2, ["few", "align"], ["few"], args.lr, 0.0,
                   args.reptile_weight if args.meta == "reptile" else 0.0,
                   train_k=few_k, n_items=n_items)
 
@@ -573,6 +578,16 @@ def main():
     blends = np.array([detail[k]["blend"] for k in sorted(detail)])
     spread = float(blends.std(axis=0).max())
     print(f"gate spread across truncation lengths: {spread:.4f}")
+
+    # Fitted output gains. A member stuck near 1.0 while the others grew
+    # has not been allowed to calibrate its scale, which looks exactly
+    # like a member the gate has decided to ignore.
+    owner = {"zero": model.expert_zero, "few": model.expert_few,
+             "warm": model.expert_warm}
+    gains = "   ".join(
+        f"{NAMES[n]} {float(owner[n].log_gain.exp()):.3f}"
+        for n in model.use_experts if owner[n] is not None)
+    print(f"fitted output gains: {gains}")
     if spread < 0.01:
         print("  the gate is flat, so the experts are not distinguishable "
               "as built. Raise --gate-lr, set --entropy 0, and check that "

@@ -68,6 +68,16 @@ class ExpertZero(nn.Module):
         nn.init.normal_(self.net[-1].weight, std=0.01)
         nn.init.zeros_(self.net[-1].bias)
 
+        # Output gain. The blend normalises every expert to unit length
+        # so that the gate weights describe the mixture rather than the
+        # accident of which expert emits the longest vector. That costs
+        # each expert its only means of calibrating scale, so the scale
+        # comes back as an explicit parameter owned by the expert and
+        # trained in whatever stage trains the expert. Without it an
+        # expert whose alignment layer is frozen is pinned to unit
+        # length and cannot reach the amplitude the residuals need.
+        self.log_gain = nn.Parameter(torch.zeros(1))
+
     def forward(self, attributes):
         return self.net(attributes)
 
@@ -138,6 +148,7 @@ class ExpertFew(nn.Module):
         # so the fitted value is reported at the end of a run rather than
         # left unexamined.
         self.raw_decay = nn.Parameter(torch.tensor(float(decay)))
+        self.log_gain = nn.Parameter(torch.zeros(1))
 
         # The meta-learned initialisation.
         self.init_net = nn.Sequential(
@@ -276,6 +287,7 @@ class ExpertWarm(nn.Module):
         self.register_buffer("propagated", torch.zeros(n_items, d),
                              persistent=False)
         self.register_buffer("ready", torch.zeros(1), persistent=False)
+        self.log_gain = nn.Parameter(torch.zeros(1))
         self.adjacency = None
         self.adjacency_t = None
 
@@ -502,8 +514,11 @@ class HeteroMoE(nn.Module):
         def unit(x, eps=1e-6):
             return x / torch.sqrt((x * x).sum(dim=-1, keepdim=True) + eps)
 
+        owner = {"zero": self.expert_zero, "few": self.expert_few,
+                 "warm": self.expert_warm}
         aligned = torch.stack(
-            [self.align[name](unit(vectors[name]))
+            [self.align[name](unit(vectors[name])
+                              * torch.exp(owner[name].log_gain))
              for name in self.use_experts], dim=1)
         z = (aligned * weights.unsqueeze(-1)).sum(dim=1)
 
