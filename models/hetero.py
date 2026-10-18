@@ -491,7 +491,7 @@ class HeteroMoE(nn.Module):
                  inner_steps=5, inner_lr=0.5, meta="reptile", decay=0.5,
                  gcn_layers=3, temperature=1.0, bias_shrinkage=5.0,
                  few_prior="global", few_ridge=0.0, few_window=8,
-                 band_strength=2.0, band_few_max=8):
+                 band_strength=5.0, band_few_max=8):
         super().__init__()
 
         raw = torch.as_tensor(item_vectors, dtype=torch.float32)
@@ -579,16 +579,35 @@ class HeteroMoE(nn.Module):
         vectors, gain = {}, torch.zeros(n, 1, device=device)
         adapted = initial = None
 
+        # Which experts any user in this batch actually needs. Under a
+        # firm band prior an expert outside its stage receives a weight
+        # of about 0.018, so evaluating it buys almost nothing and costs
+        # a full forward pass. When no user in the batch falls in its
+        # band it is skipped altogether and contributes a zero vector,
+        # which the blend handles already since E_warm emits exactly
+        # that at k=0. Batches sorted by history length therefore cost
+        # one expert rather than three, which is the latency argument
+        # for banded routing: the design does not merely down-weight the
+        # experts outside a stage, it lets you not run them.
+        needed = self.needed_experts(batch)
+
         if self.expert_zero is not None:
-            vectors["zero"] = self.expert_zero(batch["attributes"])
+            vectors["zero"] = (self.expert_zero(batch["attributes"])
+                               if needed["zero"]
+                               else torch.zeros(n, self.d, device=device))
 
         if self.expert_few is not None:
-            adapted, initial, gain = self.expert_few(
-                support_items, res, mask, batch["attributes"])
-            vectors["few"] = adapted
+            if needed["few"]:
+                adapted, initial, gain = self.expert_few(
+                    support_items, res, mask, batch["attributes"])
+                vectors["few"] = adapted
+            else:
+                vectors["few"] = torch.zeros(n, self.d, device=device)
 
         if self.expert_warm is not None:
-            vectors["warm"] = self.expert_warm(support_items, res, mask)
+            vectors["warm"] = (self.expert_warm(support_items, res, mask)
+                               if needed["warm"]
+                               else torch.zeros(n, self.d, device=device))
 
         # Disagreement between the two non-adaptive experts, which says
         # whether the registration record and the ratings point the same
@@ -656,6 +675,34 @@ class HeteroMoE(nn.Module):
 
         return z, bu, weights, adapted, initial
 
+    def bands(self, batch):
+        """Boolean membership of each lifecycle stage, per user."""
+        k = batch["k"].to(self.active.dtype).unsqueeze(-1)
+        return {
+            "zero": (k == 0),
+            "few": (k >= 1) & (k <= self.band_few_max),
+            "warm": k > self.band_few_max,
+        }
+
+    def needed_experts(self, batch):
+        """
+        Which experts must actually be evaluated for this batch.
+
+        An expert is needed if any user in the batch is in its band, or
+        if it is the only member left after an ablation, or if the band
+        prior is switched off and the gate is choosing freely.
+        """
+        if self.band_strength == 0.0:
+            return {name: True for name in self.use_experts}
+        present = self.bands(batch)
+        needed, any_owner = {}, False
+        for name in self.use_experts:
+            needed[name] = bool(present[name].any())
+            any_owner = any_owner or needed[name]
+        if not any_owner:
+            needed = {name: True for name in self.use_experts}
+        return needed
+
     def band_prior(self, batch):
         """
         A soft preference for the expert that owns each stage.
@@ -684,14 +731,9 @@ class HeteroMoE(nn.Module):
         if self.band_strength == 0.0:
             return torch.zeros(n, self.n_experts, device=device)
 
-        k = batch["k"].to(self.active.dtype).unsqueeze(-1)
-        bands = {
-            "zero": (k == 0),
-            "few": (k >= 1) & (k <= self.band_few_max),
-            "warm": k > self.band_few_max,
-        }
+        present = self.bands(batch)
         prior = torch.cat(
-            [bands[name].to(self.active.dtype) for name in self.use_experts],
+            [present[name].to(self.active.dtype) for name in self.use_experts],
             dim=-1)
         return prior * self.band_strength
 
