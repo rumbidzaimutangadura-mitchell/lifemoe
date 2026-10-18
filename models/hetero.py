@@ -435,8 +435,28 @@ class Gate(nn.Module):
         nn.init.normal_(self.net[-1].weight, std=0.01)
         nn.init.zeros_(self.net[-1].bias)
 
+    # How far the gate's own network may move each logit, plus or minus.
+    # Deliberately smaller than half the band bonus below, so that the
+    # expert owning a lifecycle stage always leads it.
+    SPAN = 0.5
+
     def logits(self, features):
-        return self.net(features) / self.temperature
+        """
+        Bounded logits, each in [-SPAN, +SPAN].
+
+        Without a bound the network can learn logits of any size, and a
+        stage prior added alongside them is then swamped: a bonus of two
+        decides nothing against a learned logit of twelve. That is
+        exactly what happened, and it is why the gate kept handing k=0
+        to E_few in spite of the prior. Bounding the gate's own
+        contribution fixes how much it may move a weight, so a prior
+        larger than twice the span always decides which expert leads
+        while the gate still shapes the blend inside that. The result is
+        an ordinary softmax over bounded logits, not a mask: with a
+        bonus of 2.0 the owning expert's share runs from about 0.58 when
+        the gate pushes hardest against it to about 0.91 when it agrees.
+        """
+        return self.SPAN * torch.tanh(self.net(features) / self.temperature)
 
     def forward(self, features, prior=None):
         """
