@@ -1,29 +1,4 @@
-"""
-Staged training for the heterogeneous mixture of experts.
 
-Nothing in data/ changes, and neither train.py nor models/lifemoe.py is
-touched, so the two-expert results stay reproducible alongside this.
-
-The four stages exist to stop the mixture collapsing. Trained from
-scratch all at once, a gate will settle on whichever expert happens to be
-useful first and starve the rest before they have learned anything. So
-each expert is fitted where it is meant to operate, the gate is then
-trained with the experts held still, and only at the end is everything
-allowed to move together, slowly.
-
-    1  zero and warm, together with the item table and the biases.
-       The few-shot expert takes no part.
-
-    2  the few-shot expert alone, meta-trained on short histories only,
-       with everything from stage one frozen.
-
-    3  the gate alone, with all three experts frozen.
-
-    4  everything, at a low learning rate.
-
-Run it as one command. Stage lengths are set by flags and any of them can
-be set to zero to skip it.
-"""
 
 import argparse
 import json
@@ -159,13 +134,7 @@ def find_columns(history):
 
 
 def build_adjacency(users, histories, item_index, n_items, device):
-    """
-    The degree-normalised item-by-user adjacency of the training split.
-
-    Built from training users only. Held-out users never enter the graph,
-    which is the point: their vectors are aggregated from propagated item
-    embeddings at prediction time rather than looked up.
-    """
+    
     item_column, _ = find_columns(histories[users[0]])
 
     highest = max(item_index)
@@ -205,15 +174,7 @@ def build_adjacency(users, histories, item_index, n_items, device):
 # ----------------------------------------------------------------------
 
 def evaluate(model, loader, device, n_negatives, n_items, seed, experts):
-    """
-    Four measures at every truncation length.
-
-    RMSE and MAE say how close the predicted ratings are and differ in
-    how harshly they treat large errors. Hit rate and NDCG at ten say
-    whether the films a user liked reach the top of a ranked list, which
-    is what a recommender is used for. Reporting only one of these pairs
-    would leave half the question unanswered.
-    """
+   
     model.eval()
     generator = torch.Generator(device=device).manual_seed(seed)
 
@@ -347,12 +308,6 @@ def run_stage(name, model, loaders, device, args, epochs, groups, active,
         print("  nothing to train in this stage")
         return None
 
-    # The gate is excluded from weight decay. It is a very small network
-    # whose entire job is to be sensitive to its input, and the signal
-    # reaching it is weak because the experts it weights are already
-    # close to each other. Decay then wins, the first layer collapses
-    # towards zero, and the gate degenerates into a constant that looks
-    # exactly like the experts being interchangeable.
     no_decay = ("bias", "item_bias", "log_temperature", "gate.", "raw_decay",
                 "log_gain", "raw_ridge", "phi0")
     decayed, plain = [], []
@@ -367,11 +322,6 @@ def run_stage(name, model, loaders, device, args, epochs, groups, active,
     best = {"val": float("inf"), "state": None, "epoch": -1}
     stale = 0
 
-    # A stage restricted to short histories is validated on short
-    # histories too. Scored over the full range, the lengths it is not
-    # being trained for dominate, validation barely moves, and early
-    # stopping fires on the first epoch regardless of what the expert is
-    # actually learning.
     if regime is None:
         regime = "few" if train_k is not None else None
     suffix = f"_{regime}" if regime else ""
@@ -535,31 +485,13 @@ def main():
     first = [e for e in ("zero", "warm") if e in experts]
     n_items = len(item_ids)
 
-    # Stage one, joint: both non-adaptive experts are summed under a
-    # near-uniform fixed blend and trained on one loss across every
-    # history length. Nothing in that objective asks them to be
-    # different, so they are free to converge on the same direction, and
-    # once they have, the gate in stage three is splitting a weight that
-    # the loss no longer cares about.
-    #
-    # Stage one, split: each expert is fitted where it is the only
-    # explainer. E_zero sees k=0 alone, where ratings do not exist, so
-    # the only thing it can learn is the attribute-to-taste map. E_warm
-    # then fits the long histories with E_zero frozen, so it is trained
-    # on what attributes have already failed to explain. That is the
-    # same logic as the truncation curriculum, applied to the members
-    # rather than to the users.
+   
     if first:
         if args.stage1_mode == "split" and len(first) == 2:
             run_stage("1a (zero, k=0 only)", model, loaders, device, args,
                       args.stage1, ["shared", "align", "zero"], ["zero"],
                       args.lr, 0.0, 0.0, n_items=n_items, regime="zero")
-            # The item table stays trainable here. It is shared
-            # infrastructure rather than a member, and freezing it at
-            # what k=0 alone could learn would handicap the warm expert
-            # for reasons that have nothing to do with the graph. Stage
-            # four re-tunes everything jointly, so any drift away from
-            # what E_zero needs is recoverable.
+           
             run_stage("1b (warm, long histories)", model, loaders, device,
                       args, args.stage1, ["shared", "align", "warm"],
                       ["warm"], args.lr, 0.0, 0.0, n_items=n_items,
@@ -570,10 +502,7 @@ def main():
                       args.lr, 0.0, 0.0, n_items=n_items)
 
     if "few" in experts:
-        # "align" is included for the same reason it was in stages 1a
-        # and 1b. Only the active expert's alignment layer receives
-        # gradient, because the others enter the blend at weight zero,
-        # so this cannot disturb what the earlier stages fitted.
+        
         run_stage("2 (few shot, meta-trained)", model, loaders, device, args,
                   args.stage2, ["few", "align"], ["few"], args.lr, 0.0,
                   args.reptile_weight if args.meta == "reptile" else 0.0,
@@ -610,9 +539,6 @@ def main():
     spread = float(blends.std(axis=0).max())
     print(f"gate spread across truncation lengths: {spread:.4f}")
 
-    # Fitted output gains. A member stuck near 1.0 while the others grew
-    # has not been allowed to calibrate its scale, which looks exactly
-    # like a member the gate has decided to ignore.
     owner = {"zero": model.expert_zero, "few": model.expert_few,
              "warm": model.expert_warm}
     gains = "   ".join(

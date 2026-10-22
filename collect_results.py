@@ -1,13 +1,4 @@
-"""
-Build the paper's tables from the JSON files written by train_hetero.py.
 
-Every run writes results/<tag>.json. This reads whichever tags you name,
-averages over seeds where several share a prefix, and prints the two
-tables in a form you can paste into a manuscript, plus a CSV for each.
-
-    python collect_results.py                 # everything in results/
-    python collect_results.py --headline final --csv
-"""
 
 import argparse
 import csv
@@ -31,10 +22,7 @@ def load(tag):
 
 
 def group(tags):
-    """
-    Collect runs that differ only by a trailing _s<digit> seed suffix.
-    Returns {stem: [run, run, ...]} preserving the order first seen.
-    """
+  
     out = {}
     for tag in tags:
         blob = load(tag)
@@ -145,11 +133,7 @@ def table_overall(groups, csv_out):
 
 
 def table_gate(groups, headline, csv_out):
-    """
-    Gate weight against truncation length for the headline model. This is
-    the figure that shows the handover between experts, so it is printed
-    separately and averaged over seeds.
-    """
+   
     runs = groups.get(headline)
     if not runs:
         print(f"\n\n(no runs found for --headline {headline}, "
@@ -172,12 +156,7 @@ def table_gate(groups, headline, csv_out):
 
 
 def table_gains(groups, csv_out):
-    """
-    Lifecycle gain: how much of the total achievable improvement has been
-    realised by each truncation length, relative to the k=0 floor and the
-    best length available. This is the number that quantifies the
-    lifecycle claim rather than merely illustrating it.
-    """
+    
     header = ["Configuration", "k", "RMSE", "share of achievable gain"]
     rows = []
     for stem, runs in groups.items():
