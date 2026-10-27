@@ -1,75 +1,146 @@
-# LifeMoE: one codebase, both datasets
+# LifeMoE
 
-Replaces the `make_dataset_variant.py` arrangement. There is now one
-`data/` package, one `train_hetero.py`, and a `--dataset` flag.
+Lifecycle-aware mixture of experts. `E_zero` reads the registration record,
+`E_few` a short recent window meta-learned with Reptile, `E_warm` items
+propagated over the interaction graph. A gated softmax blends them, shifted by
+a graded lifecycle prior.
 
-## What to do with these files
+## Install
 
-Copy them over your repo, keeping your own `data/__init__.py` and
-`models/__init__.py`:
+```bash
+pip install -r requirements.txt
+```
 
-    data/movielens.py      replaced   (ML-1M and ML-100K in one loader)
-    data/features.py       replaced   (per-dataset feature cache)
-    data/splits.py         unchanged  (included for completeness)
-    data/dataset.py        unchanged  (included for completeness)
-    models/hetero.py       replaced   (needed_experts removed)
-    train_hetero.py        replaced   (--dataset added)
+## Data
 
-Then delete, as they are now dead:
+```
+data/raw/ml-100k/     u.data, u.item, u.user
+data/raw/ml-1m/       ratings.dat, users.dat, movies.dat
+```
 
-    data/movielens100k.py
-    data_ml100k/
-    train_ml100k.py
+<https://files.grouplens.org/datasets/movielens/ml-100k.zip>
+<https://files.grouplens.org/datasets/movielens/ml-1m.zip>
 
-`make_dataset_variant.py` still works and is still the route for
-Book-Crossing. It is simply no longer needed for these two.
+On Kaggle the loader also searches `/kaggle/input/*/`.
 
-## Running
+```bash
+python -m data.movielens ml-100k
+python -m data.movielens ml-1m
+```
 
-    python train_hetero.py --dataset ml-100k --entropy 0 --band-strength 3 \
-        --seed 0 --tag ml100k_final_s0
+## Run
 
-    python train_hetero.py --dataset ml-1m   --entropy 0 --band-strength 3 \
-        --seed 0 --tag ml1m_final_s0
+```bash
+python train_hetero.py --dataset ml-100k --entropy 0 --band-strength 3 \
+    --seed 0 --tag ml100k_final_s0
+```
 
-`results/` is still shared, so keep the dataset in every tag.
+Writes `results/<tag>.json`. `results/` is shared, so every tag carries the
+dataset.
 
-Raw files go in `data/raw/ml-1m/` and `data/raw/ml-100k/`. On Kaggle the
-loader also searches `/kaggle/input/*/`, so an attached dataset is found
-without any path edit.
+## The prior
 
-Feature caches are now separate, `data/processed/ml-1m/` and
-`data/processed/ml-100k/`, so the MiniLM item vectors of the two datasets
-can never be mistaken for each other.
+```
+m_zero = exp(-k / zero_scale)
+m_warm = k / (k + warm_scale)
+m_few  = (1 - m_zero) * (1 - m_warm)
+prior  = band_strength * (m_zero, m_few, m_warm)
+```
 
-Nothing is located at import time any more, so importing the package no
-longer fails because one dataset's files are absent. That was the
-`FileNotFoundError: MovieLens-1M not found` at the top of `train_hetero.py`.
+Defaults: `--band-strength 3 --zero-scale 1.5 --warm-scale 6`
 
-## The one behavioural change
+```
+ k    E_zero   E_few   E_warm
+ 0     0.844   0.114    0.042
+ 1     0.297   0.605    0.098
+ 3     0.077   0.784    0.139
+ 8     0.062   0.598    0.340
+13     0.063   0.444    0.493
+80     0.048   0.162    0.789
+```
 
-`needed_experts` is gone. It used to ask, per expert, whether ANY user in
-the batch fell inside that expert's lifecycle band, and if none did it
-replaced that expert's output with zeros for the whole batch. Under per-k
-evaluation every user shares one k, so only the owning expert produced a
-real vector and the other gate weights multiplied nothing. The mixture was
-a selection, not a blend, at any band strength above zero.
+`--band-strength 0` removes it. Gate logits are bounded at +/- 0.5, so the
+leading expert holds its stage while `band_strength * (m_top - m_second) > 1`.
 
-Every expert now computes a real vector for every batch, so the weights
-the gate reports are the shares the experts actually receive, and
-`--band-strength` controls how peaked the blend is rather than whether
-blending happens at all.
+## Experiments
 
-The guarantee is unchanged: with logits bounded at +/- 0.5, the band owner
-leads its stage for any band strength above 1.0. Lower values blend more:
+Three seeds. Swap `ml-100k` for `ml-1m`.
 
-    psi = 3.0   owner 0.844, others 0.114 and 0.042
-    psi = 2.0   owner 0.665, others 0.245 and 0.090
-    psi = 1.5   owner 0.547, others 0.331 and 0.122
-    psi = 1.0   a three-way tie; the guarantee fails
+Main:
 
-## What this does not change
+```bash
+for s in 0 1 2; do
+  python train_hetero.py --dataset ml-100k --entropy 0 --band-strength 3 \
+      --seed $s --tag ml100k_final_s$s
+done
+```
 
-Your existing result files. But the code no longer reproduces them, since
-they came from runs that had the shortcut. Re-run both datasets from this
-codebase before building any table on them.
+Expert ablations:
+
+```bash
+for s in 0 1 2; do
+  python train_hetero.py --dataset ml-100k --entropy 0 --band-strength 3 \
+      --experts few,warm  --seed $s --tag ml100k_abl_nozero_s$s
+  python train_hetero.py --dataset ml-100k --entropy 0 --band-strength 3 \
+      --experts zero,warm --seed $s --tag ml100k_abl_nofew_s$s
+  python train_hetero.py --dataset ml-100k --entropy 0 --band-strength 3 \
+      --experts zero,few  --seed $s --tag ml100k_abl_nowarm_s$s
+done
+```
+
+Single experts (prior has no effect on a one-expert softmax):
+
+```bash
+for e in zero few warm; do
+  python train_hetero.py --dataset ml-100k --entropy 0 --experts $e \
+      --seed 0 --tag ml100k_solo_${e}_s0
+done
+```
+
+Without the prior:
+
+```bash
+for s in 0 1 2; do
+  python train_hetero.py --dataset ml-100k --entropy 0 --band-strength 0 \
+      --seed $s --tag ml100k_noprior_s$s
+done
+```
+
+Parameter sweep, selected on validation RMSE:
+
+```bash
+python train_hetero.py --dataset ml-100k --entropy 0 --band-strength 3   --zero-scale 1.5 --warm-scale 6  --seed 0 --tag ml100k_sweep_base_s0
+python train_hetero.py --dataset ml-100k --entropy 0 --band-strength 2   --zero-scale 1.5 --warm-scale 6  --seed 0 --tag ml100k_sweep_psi2_s0
+python train_hetero.py --dataset ml-100k --entropy 0 --band-strength 1.5 --zero-scale 1.5 --warm-scale 6  --seed 0 --tag ml100k_sweep_psi1.5_s0
+python train_hetero.py --dataset ml-100k --entropy 0 --band-strength 3   --zero-scale 1.0 --warm-scale 6  --seed 0 --tag ml100k_sweep_zs1.0_s0
+python train_hetero.py --dataset ml-100k --entropy 0 --band-strength 3   --zero-scale 3.0 --warm-scale 6  --seed 0 --tag ml100k_sweep_zs3.0_s0
+python train_hetero.py --dataset ml-100k --entropy 0 --band-strength 3   --zero-scale 1.5 --warm-scale 3  --seed 0 --tag ml100k_sweep_ws3_s0
+python train_hetero.py --dataset ml-100k --entropy 0 --band-strength 3   --zero-scale 1.5 --warm-scale 12 --seed 0 --tag ml100k_sweep_ws12_s0
+```
+
+## Layout
+
+```
+data/movielens.py     both datasets, set_dataset() chooses
+data/splits.py        user-level split, truncation, K_VALUES
+data/features.py      attribute one-hots, MiniLM item vectors, lifecycle state
+data/dataset.py       batching, padding, masks
+models/hetero.py      experts, gate, HeteroMoE
+train_hetero.py       four-stage schedule and evaluation
+make_dataset_variant.py   standalone pipeline for a third dataset
+```
+
+## Schedule
+
+1. `E_zero` and `E_warm`, each where it is the only explainer
+2. `E_few`, meta-trained on short truncations
+3. gate alone, higher learning rate
+4. joint fine tune, low rate
+
+Each stage early-stops on validation RMSE.
+
+## Evaluation
+
+70/10/20 split by user. Each test user is evaluated at every k in `K_VALUES`:
+first k ratings are the support, later ratings the targets. Ranking uses one
+held-out positive against 100 uniform negatives; HR@10, NDCG@10, RMSE, MAE.
