@@ -1,5 +1,3 @@
-
-
 import argparse
 import json
 import time
@@ -63,6 +61,17 @@ def parse_args():
                         "that. The gate stays a softmax and can "
                         "overrule the prior; 0 removes it entirely and "
                         "is the comparison row")
+    p.add_argument("--band-shape", choices=("hard", "soft"), default="soft",
+                   help="hard gives the whole prior to the expert whose "
+                        "band contains k, so E_zero drops from 0.844 to "
+                        "0.018 between k=0 and k=1. soft grades the prior "
+                        "with k, so each expert gives way gradually")
+    p.add_argument("--zero-scale", type=float, default=1.5,
+                   help="soft shape only: how many ratings it takes for "
+                        "E_zero's share of the prior to decay")
+    p.add_argument("--warm-scale", type=float, default=6.0,
+                   help="soft shape only: where the hand-over from E_few "
+                        "to E_warm falls. 6 puts it near k=13")
     p.add_argument("--band-few-max", type=int, default=8,
                    help="last truncation length that belongs to the "
                         "few-shot expert under banded routing")
@@ -482,7 +491,8 @@ def main():
         bias_shrinkage=args.bias_shrinkage,
         few_prior=args.few_prior, few_ridge=args.few_ridge,
         few_window=args.few_window, band_strength=args.band_strength,
-        band_few_max=args.band_few_max,
+        band_few_max=args.band_few_max, band_shape=args.band_shape,
+        zero_scale=args.zero_scale, warm_scale=args.warm_scale,
     ).to(device)
 
     print(f"\ntrainable parameters: "

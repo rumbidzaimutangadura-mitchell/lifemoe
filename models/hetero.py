@@ -274,7 +274,8 @@ class HeteroMoE(nn.Module):
                  inner_steps=5, inner_lr=0.5, meta="reptile", decay=0.5,
                  gcn_layers=3, temperature=1.0, bias_shrinkage=5.0,
                  few_prior="global", few_ridge=0.0, few_window=8,
-                 band_strength=5.0, band_few_max=8):
+                 band_strength=5.0, band_few_max=8,
+                 band_shape="soft", zero_scale=1.5, warm_scale=6.0):
         super().__init__()
 
         raw = torch.as_tensor(item_vectors, dtype=torch.float32)
@@ -309,6 +310,9 @@ class HeteroMoE(nn.Module):
 
         self.band_strength = float(band_strength)
         self.band_few_max = int(band_few_max)
+        self.band_shape = str(band_shape)
+        self.zero_scale = float(zero_scale)
+        self.warm_scale = float(warm_scale)
         self.n_experts = len(self.use_experts)
         self.gate = Gate(n_features=6, n_experts=self.n_experts,
                          temperature=temperature)
@@ -444,19 +448,43 @@ class HeteroMoE(nn.Module):
         peaked the blend is rather than whether blending happens at all.
         """
         return {name: True for name in self.use_experts}
+
     def band_prior(self, batch):
-        
+        """
+        The logit bonus given to each expert, as a function of k.
+
+        hard  the whole bonus goes to the expert whose band contains k.
+              E_zero therefore falls from 0.844 of the mixture at k=0 to
+              0.018 at k=1, on the strength of a single rating.
+
+        soft  the bonus is graded, so each expert gives way gradually:
+
+                m_zero = exp(-k / zero_scale)          1 at k=0, decaying
+                m_warm = k / (k + warm_scale)          0 at k=0, rising
+                m_few  = (1 - m_zero) * (1 - m_warm)   peaking between
+
+              With zero_scale 1.5 and warm_scale 6, E_zero still holds
+              about 0.30 at k=1 and the hand-over to E_warm falls near
+              k=13, which is band_few_max under the hard shape.
+        """
         n = batch["k"].shape[0]
         device = self.active.device
         if self.band_strength == 0.0:
             return torch.zeros(n, self.n_experts, device=device)
+
+        if self.band_shape == "soft":
+            k = batch["k"].to(self.active.dtype).unsqueeze(-1).to(device)
+            m = {"zero": torch.exp(-k / self.zero_scale),
+                 "warm": k / (k + self.warm_scale)}
+            m["few"] = (1.0 - m["zero"]) * (1.0 - m["warm"])
+            soft = torch.cat([m[name] for name in self.use_experts], dim=-1)
+            return soft * self.band_strength
 
         present = self.bands(batch)
         prior = torch.cat(
             [present[name].to(self.active.dtype) for name in self.use_experts],
             dim=-1)
         return prior * self.band_strength
-
     def score(self, z, bu, items):
         e = self.item_table(items)
         item_b = self.item_bias(items).squeeze(-1)
