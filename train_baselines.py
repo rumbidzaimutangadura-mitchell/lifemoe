@@ -116,27 +116,43 @@ def parse_args():
     p.add_argument("--fm-lr", type=float, default=0.005)
     p.add_argument("--fm-epochs", type=int, default=30)
     p.add_argument("--fm-patience", type=int, default=4)
-    p.add_argument("--melu-emb", type=int, default=32)
+    # MeLU defaults follow options.py in the authors' release: embedding 32
+    # per field over 8 fields, two hidden layers of 64, one local update,
+    # outer 5e-5, inner 5e-6. The embedding here is 128 per side so the
+    # decision network sees the same 256 inputs their 8 fields give.
+    p.add_argument("--melu-emb", type=int, default=128)
     p.add_argument("--melu-hidden", type=int, default=64)
     p.add_argument("--melu-inner-lr", type=float, nargs="+",
-                   default=[0.01, 0.05])
+                   default=[5e-6, 5e-5, 5e-4])
     p.add_argument("--melu-inner-steps", type=int, default=1)
-    p.add_argument("--melu-lr", type=float, default=0.001)
+    p.add_argument("--melu-lr", type=float, default=5e-5)
     p.add_argument("--melu-epochs", type=int, default=20)
     p.add_argument("--melu-patience", type=int, default=4)
-    p.add_argument("--melu-second-order", action="store_true",
-                   help="full MAML. Default is first order, which is what "
-                        "RecBole-MetaRec evaluates.")
-    p.add_argument("--dn-hidden", type=int, default=128)
+    p.add_argument("--melu-first-order", action="store_true",
+                   help="FOMAML. The authors' release always sets "
+                        "create_graph=True, so full MAML is the default.")
+    # DropoutNet defaults follow the authors' release: two tanh blocks of
+    # 800 and 400 with batch normalisation, momentum SGD at 0.005 with a
+    # step decay, dropout 0.5 applied to both sides.
+    p.add_argument("--dn-hidden", type=int, nargs="+", default=[800, 400])
     p.add_argument("--dn-drop", type=float, nargs="+", default=[0.3, 0.5])
-    p.add_argument("--dn-lr", type=float, default=0.001)
+    p.add_argument("--dn-lr", type=float, default=0.005)
+    p.add_argument("--dn-momentum", type=float, default=0.9)
+    p.add_argument("--dn-step", type=int, default=15)
+    p.add_argument("--dn-gamma", type=float, default=0.1)
     p.add_argument("--dn-epochs", type=int, default=40)
     p.add_argument("--dn-batch", type=int, default=8192)
     p.add_argument("--dn-patience", type=int, default=5)
+    # GC-MC defaults follow the authors' release: dropout 0.7, two basis
+    # matrices in the decoder, ordinal weight accumulation, symmetric
+    # normalisation, hidden sizes 500 then 75.
     p.add_argument("--gcmc-dim", type=int, nargs="+", default=[32, 64])
+    p.add_argument("--gcmc-hidden", type=int, default=500)
     p.add_argument("--gcmc-levels", type=int, default=5)
-    p.add_argument("--gcmc-lr", type=float, default=0.005)
-    p.add_argument("--gcmc-decay", type=float, default=1e-5)
+    p.add_argument("--gcmc-bases", type=int, default=2)
+    p.add_argument("--gcmc-dropout", type=float, default=0.7)
+    p.add_argument("--gcmc-lr", type=float, default=0.01)
+    p.add_argument("--gcmc-decay", type=float, default=0.0)
     p.add_argument("--gcmc-epochs", type=int, default=30)
     p.add_argument("--gcmc-patience", type=int, default=4)
     p.add_argument("--mode", default="pairs", choices=["pairs", "sample"],
@@ -608,16 +624,23 @@ class DropoutNetModel(Baseline):
     At prediction time p_u is the support fold-in, which at k=0 is
     exactly the zero vector the dropout trained for.
 
-    One adaptation, stated for the record: the paper fits the networks
+    Following the authors' release, each tower is a stack of
+    Linear -> BatchNorm -> tanh blocks of width 800 then 400, with a
+    bare linear read-out, and the preference inputs are standardised
+    column-wise and clipped at five standard deviations before they
+    enter. The standardiser fitted on the training users is reused for
+    the test-time fold-in, so both sit on one scale.
+
+    Two adaptations, stated for the record. The paper fits the networks
     to reproduce the latent model's own scores, since its task is
-    implicit top-k. Here they are fitted to the observed ratings, so
-    that the baseline is measured on the loss this protocol evaluates
-    rather than on its distance from a different model. The dropout
-    mechanism, which is the paper's contribution, is unchanged.
+    implicit top-k; here they are fitted to the observed ratings, so the
+    baseline is measured on the loss this protocol evaluates. And the
+    paper draws 2500 top-scoring plus 2500 random items per user, while
+    this protocol supplies observed ratings only.
     """
 
     def __init__(self, mu, item_bias, factors, item_vectors,
-                 user_net, item_net, user_shrink, ridge):
+                 user_net, item_net, user_shrink, ridge, scaler):
         super().__init__(mu, item_bias)
         self.Q = factors
         self.rank = factors.shape[1]
@@ -625,6 +648,12 @@ class DropoutNetModel(Baseline):
         self.user_net, self.item_net = user_net, item_net
         self.user_shrink = float(user_shrink)
         self.ridge = float(ridge)
+        self.user_scaler, self.item_scaler = scaler
+
+    def eval(self):
+        self.user_net.eval()
+        self.item_net.eval()
+        return self
 
     def fold_in(self, batch, bu):
         size = batch["query_items"].shape[0]
@@ -644,15 +673,19 @@ class DropoutNetModel(Baseline):
         size = batch["query_items"].shape[0]
         weights = self._stub(size)
         bu = self.support_bias(batch, self.user_shrink)
-        preference = self.fold_in(batch, bu)
+        preference = standardise(self.fold_in(batch, bu), self.user_scaler)
         latent = self.user_net(
             torch.cat([preference, batch["attributes"]], dim=-1))
         return latent, bu, weights, None, None
 
     def score(self, z, bu, items):
-        item_input = torch.cat([self.Q[items], self.item_vectors[items]],
-                               dim=-1)
-        latent = self.item_net(item_input)
+        shape = items.shape
+        preference = standardise(self.Q[items].reshape(-1, self.rank),
+                                 self.item_scaler)
+        item_input = torch.cat(
+            [preference, self.item_vectors[items].reshape(shape[0] * shape[1], -1)],
+            dim=-1)
+        latent = self.item_net(item_input).reshape(shape[0], shape[1], -1)
         dot = (latent * z.unsqueeze(1)).sum(dim=-1)
         return self.mu + bu.unsqueeze(1) + self.bi[items] + dot
 
@@ -661,22 +694,58 @@ class GCMCNet(torch.nn.Module):
     """Parameters for GC-MC. Kept as a module so the trained state can be
     saved and restored in one call."""
 
-    def __init__(self, n_items, content_dim, dim, levels):
+    def __init__(self, n_items, content_dim, dim, levels, hidden,
+                 bases, dropout):
         super().__init__()
         import torch.nn as nn
-        self.identity = nn.Embedding(n_items, dim)
+        self.levels, self.dropout = levels, dropout
+        self.identity = nn.Embedding(n_items, hidden)
+        # Side information runs through its own relu dense layer and is
+        # concatenated after the convolution, as in the reference's
+        # side-information model, rather than added to the node features.
         self.side = nn.Linear(content_dim, dim)
-        self.message = nn.Parameter(torch.empty(levels, dim, dim))
-        self.user_dense = nn.Linear(dim, dim)
-        self.item_dense = nn.Linear(dim, dim)
-        self.decoder = nn.Parameter(torch.empty(levels, dim, dim))
-        for tensor in (self.identity.weight, self.message, self.decoder):
-            torch.nn.init.normal_(tensor, std=0.05)
+        self.message = nn.Parameter(torch.empty(levels, hidden, hidden))
+        self.user_dense = nn.Linear(hidden + dim, dim, bias=False)
+        self.item_dense = nn.Linear(hidden + dim, dim, bias=False)
+        # Decoder by basis decomposition: a few shared matrices combined
+        # by per-level scalars, which is what the paper uses in place of
+        # one independent matrix per rating.
+        self.basis = nn.Parameter(torch.empty(bases, dim, dim))
+        self.combination = nn.Parameter(torch.empty(bases, levels))
 
-    def node(self, items, content):
-        """Item node features: an identity embedding plus the side
-        information channel, which is GC-MC's way of admitting content."""
-        return self.identity(items) + self.side(content[items])
+        for tensor in (self.identity.weight, self.message):
+            glorot(tensor)
+        for index in range(bases):
+            orthogonal(self.basis.data[index], scale=1.1)
+        nn.init.uniform_(self.combination, -0.1, 0.1)
+        glorot(self.side.weight)
+        nn.init.zeros_(self.side.bias)
+        glorot(self.user_dense.weight)
+        glorot(self.item_dense.weight)
+
+    def ordinal(self):
+        """Ordinal weight accumulation: the matrix used for level r is
+        the running sum of the matrices up to r, which ties adjacent
+        rating levels together and encodes their order."""
+        return torch.cumsum(self.message, dim=0)
+
+    def identity_features(self, items):
+        return self.identity(items)
+
+    def content_features(self, items, content):
+        return torch.relu(self.side(content[items]))
+
+
+def glorot(tensor):
+    rows, columns = tensor.shape[-2], tensor.shape[-1]
+    bound = (6.0 / (rows + columns)) ** 0.5
+    torch.nn.init.uniform_(tensor, -bound, bound)
+
+
+def orthogonal(tensor, scale=1.1):
+    flat = torch.randn(tensor.shape[-2], tensor.shape[-1])
+    u, _, v = torch.linalg.svd(flat, full_matrices=False)
+    tensor.copy_(scale * (u if u.shape == tensor.shape else v))
 
 
 class GCMC(Baseline):
@@ -713,11 +782,14 @@ class GCMC(Baseline):
     all users and the ordering depends on the item alone.
     """
 
-    def __init__(self, mu, item_bias, net, content, levels):
+    def __init__(self, mu, item_bias, net, content, levels, item_degree):
         super().__init__(mu, item_bias)
         self.net = net
         self.content = content
         self.levels = int(levels)
+        # Symmetric normalisation needs the item degree from the
+        # training graph; the user degree is the support size.
+        self.item_degree = item_degree
         self.scale = torch.arange(
             1, levels + 1, dtype=torch.float32, device=item_bias.device)
 
@@ -725,29 +797,50 @@ class GCMC(Baseline):
         self.net.eval()
         return self
 
+    def drop(self, tensor):
+        if not self.net.training or self.net.dropout <= 0.0:
+            return tensor
+        keep = 1.0 - self.net.dropout
+        mask = (torch.rand_like(tensor) < keep).float()
+        return tensor * mask / keep
+
     def user_vector(self, batch):
         size = batch["query_items"].shape[0]
         weights = self._stub(size)
 
         mask = batch["support_mask"]
         items = batch["support_items"]
-        features = self.net.node(items, self.content)      # (B, S, d)
-        counts = mask.sum(dim=1).clamp(min=1.0).view(-1, 1, 1)
+        features = self.drop(self.net.identity_features(items))
 
-        # One message per rating level, averaged over the support.
+        # Symmetric normalisation: 1/sqrt(d_u) on the user side, where
+        # d_u is the support size, and 1/sqrt(d_v) per neighbouring item.
+        counts = mask.sum(dim=1).clamp(min=1.0).view(-1, 1, 1)
+        weighting = mask / self.item_degree[items].clamp(min=1.0).sqrt()
+
         levels = torch.round(batch["support_ratings"]).clamp(1, self.levels)
         selector = torch.stack(
-            [((levels == r + 1).float() * mask) for r in range(self.levels)],
-            dim=1)                                          # (B, R, S)
-        messages = torch.einsum("brs,bsd->brd", selector, features) / counts
+            [((levels == r + 1).float() * weighting)
+             for r in range(self.levels)], dim=1)           # (B, R, S)
+        messages = (torch.einsum("brs,bsd->brd", selector, features)
+                    / counts.sqrt())
 
-        accumulated = torch.einsum("brd,rde->be", messages, self.net.message)
-        hidden = self.net.user_dense(torch.relu(accumulated))
-        return hidden, torch.zeros(size, device=self.device), weights, None, None
+        accumulated = torch.einsum("brd,rde->be", messages, self.net.ordinal())
+        hidden = torch.relu(accumulated)
+        pooled = self.net.content_features(items, self.content)
+        pooled = (pooled * mask.unsqueeze(-1)).sum(dim=1) / counts.squeeze(-1)
+        joined = self.drop(torch.cat([hidden, pooled], dim=-1))
+        return (self.net.user_dense(joined),
+                torch.zeros(size, device=self.device), weights, None, None)
 
     def logits(self, z, items):
-        features = self.net.item_dense(self.net.node(items, self.content))
-        return torch.einsum("bd,rde,bne->bnr", z, self.net.decoder, features)
+        joined = torch.cat([self.net.identity_features(items),
+                            self.net.content_features(items, self.content)],
+                           dim=-1)
+        features = self.net.item_dense(self.drop(joined))
+        # Basis decomposition: shared matrices, per-level scalars.
+        projected = torch.einsum("bd,sde->bse", z, self.net.basis)
+        per_basis = torch.einsum("bse,bne->bns", projected, features)
+        return torch.einsum("bns,sr->bnr", per_basis, self.net.combination)
 
     def score(self, z, bu, items):
         probability = torch.softmax(self.logits(z, items), dim=-1)
@@ -1047,6 +1140,14 @@ def train_melu(train, validation, mu, bias, item_vectors, n_attributes,
     theta_d = [new(hidden, 2 * emb), new(hidden),
                new(hidden, hidden), new(hidden),
                new(hidden), new(1)]
+    # The reference starts its linear output at zero and relies on the
+    # meta-optimiser to find the rating scale. At its learning rate of
+    # 5e-5 that intercept cannot reach a mean rating of 3.5 in the
+    # number of steps this protocol affords, so the output bias starts
+    # at the global mean and the network learns deviations from it,
+    # which is the role mu plays in every other baseline here.
+    with torch.no_grad():
+        theta_d[-1].fill_(mu)
 
     params = (list(user_proj.parameters()) + list(item_proj.parameters())
               + theta_d)
@@ -1055,7 +1156,7 @@ def train_melu(train, validation, mu, bias, item_vectors, n_attributes,
     def build():
         return MeLU(mu, bias, item_vectors, (user_proj, item_proj),
                     theta_d, inner_lr, args.melu_inner_steps,
-                    args.melu_second_order)
+                    not args.melu_first_order)
 
     best, best_state, waited = float("inf"), None, 0
     for epoch in range(args.melu_epochs):
@@ -1066,8 +1167,12 @@ def train_melu(train, validation, mu, bias, item_vectors, n_attributes,
             z, bu, _, _, _ = model.user_vector(batch)
             prediction = model.score(z, bu, batch["query_items"])
             mask = batch["query_mask"]
-            loss = ((((prediction - batch["query_ratings"]) ** 2) * mask).sum()
-                    / mask.sum().clamp(min=1.0))
+            # The reference averages each task's own query MSE and then
+            # takes the mean over tasks, so every user counts once
+            # whatever the size of their query set.
+            per_task = ((((prediction - batch["query_ratings"]) ** 2) * mask)
+                        .sum(dim=1) / mask.sum(dim=1).clamp(min=1.0))
+            loss = per_task.mean()
             optimiser.zero_grad()
             loss.backward()
             optimiser.step()
@@ -1092,31 +1197,72 @@ def train_melu(train, validation, mu, bias, item_vectors, n_attributes,
     item_proj.load_state_dict(kept_i)
     final = MeLU(mu, bias, item_vectors, (user_proj, item_proj),
                  [p.requires_grad_() for p in kept_d],
-                 inner_lr, args.melu_inner_steps, args.melu_second_order)
+                 inner_lr, args.melu_inner_steps,
+                 not args.melu_first_order)
     return final.eval(), best
+
+
+def fit_scaler(matrix):
+    """Column means and standard deviations, as the reference's
+    prep_standardize computes them."""
+    mean = matrix.mean(dim=0, keepdim=True)
+    std = matrix.std(dim=0, keepdim=True).clamp(min=1e-8)
+    return mean, std
+
+
+def standardise(matrix, scaler):
+    """Standardise and clip at five deviations, matching the reference.
+    A dropped preference vector is then a zero in standardised space,
+    which is the column mean rather than an arbitrary origin."""
+    mean, std = scaler
+    return ((matrix - mean) / std).clamp(-5.0, 5.0)
+
+
+def tower(input_dim, widths, output_dim, device):
+    """Linear -> BatchNorm -> tanh blocks, then a bare linear read-out,
+    with the reference's truncated-normal initialisation."""
+    import torch.nn as nn
+    layers, previous = [], input_dim
+    for width in widths:
+        layers += [nn.Linear(previous, width),
+                   nn.BatchNorm1d(width, momentum=0.01, eps=0.001),
+                   nn.Tanh()]
+        previous = width
+    layers.append(nn.Linear(previous, output_dim))
+    net = nn.Sequential(*layers).to(device)
+    for module in net:
+        if isinstance(module, nn.Linear):
+            nn.init.trunc_normal_(module.weight, std=0.01, a=-0.02, b=0.02)
+            nn.init.zeros_(module.bias)
+    return net
 
 
 def train_dropoutnet(factors, fitted_bias, user_preference, attributes_train,
                      rows, cols, values, user_bias_train, mu, item_vectors,
-                     drop, args, device):
+                     drop, args, device, validation, bias, user_shrink,
+                     ridge):
     """
     Train the two DropoutNet towers against the observed ratings, with
-    the user's preference input zeroed at random so the content path has
-    to carry the prediction on its own.
+    the preference input of BOTH sides zeroed at random, as the authors'
+    release does, so each tower has to produce a usable vector from
+    content alone.
     """
-    import torch.nn as nn
     torch.manual_seed(args.seed)
 
     rank = factors.shape[1]
-    user_net = nn.Sequential(
-        nn.Linear(rank + attributes_train.shape[1], args.dn_hidden),
-        nn.ReLU(), nn.Linear(args.dn_hidden, rank)).to(device)
-    item_net = nn.Sequential(
-        nn.Linear(rank + item_vectors.shape[1], args.dn_hidden),
-        nn.ReLU(), nn.Linear(args.dn_hidden, rank)).to(device)
-    optimiser = torch.optim.Adam(
-        list(user_net.parameters()) + list(item_net.parameters()),
-        lr=args.dn_lr)
+    scaler = (fit_scaler(user_preference), fit_scaler(factors))
+    preference_u = standardise(user_preference, scaler[0])
+    preference_i = standardise(factors, scaler[1])
+
+    user_net = tower(rank + attributes_train.shape[1], args.dn_hidden,
+                     rank, device)
+    item_net = tower(rank + item_vectors.shape[1], args.dn_hidden,
+                     rank, device)
+    parameters = list(user_net.parameters()) + list(item_net.parameters())
+    optimiser = torch.optim.SGD(parameters, lr=args.dn_lr,
+                                momentum=args.dn_momentum)
+    schedule = torch.optim.lr_scheduler.StepLR(
+        optimiser, step_size=args.dn_step, gamma=args.dn_gamma)
 
     u = torch.tensor(rows, dtype=torch.long, device=device)
     i = torch.tensor(cols, dtype=torch.long, device=device)
@@ -1127,36 +1273,42 @@ def train_dropoutnet(factors, fitted_bias, user_preference, attributes_train,
 
     generator = torch.Generator().manual_seed(args.seed)
     order = torch.randperm(len(values), generator=generator)
-    cut = int(0.9 * len(order))
-    fit = order[:cut].to(device)
-    check = order[cut:].to(device)
+    fit = order.to(device)
 
     def forward(idx, dropout):
         uu, ii = u[idx], i[idx]
-        preference = user_preference[uu]
+        pu, pi = preference_u[uu], preference_i[ii]
         if dropout > 0.0:
-            keep = (torch.rand(len(idx), 1, device=device) >= dropout).float()
-            preference = preference * keep
-        latent_u = user_net(torch.cat([preference, attributes_train[uu]], -1))
-        latent_i = item_net(torch.cat([factors[ii], item_vectors[ii]], -1))
+            # Two independent subsets, one per side, as in the release.
+            keep_u = (torch.rand(len(idx), 1, device=device) >= dropout).float()
+            keep_i = (torch.rand(len(idx), 1, device=device) >= dropout).float()
+            pu, pi = pu * keep_u, pi * keep_i
+        latent_u = user_net(torch.cat([pu, attributes_train[uu]], -1))
+        latent_i = item_net(torch.cat([pi, item_vectors[ii]], -1))
         return (latent_u * latent_i).sum(dim=-1)
+
+    def current():
+        return DropoutNetModel(mu, bias, factors, item_vectors,
+                               user_net, item_net, user_shrink, ridge,
+                               scaler)
 
     best, best_state, waited = float("inf"), None, 0
     for epoch in range(args.dn_epochs):
+        user_net.train(); item_net.train()
         shuffled = fit[torch.randperm(len(fit), device=device)]
         for start in range(0, len(shuffled), args.dn_batch):
             idx = shuffled[start:start + args.dn_batch]
+            if len(idx) < 2:
+                continue            # batch normalisation needs two rows
             loss = ((forward(idx, drop) - target[idx]) ** 2).mean()
             optimiser.zero_grad()
             loss.backward()
             optimiser.step()
+        schedule.step()
 
-        with torch.no_grad():
-            # Held out with the preference input present, which is the
-            # warm condition; the cold condition is what the test
-            # protocol measures at k = 0.
-            score = (((forward(check, 0.0) - target[check]) ** 2)
-                     .mean().sqrt().item())
+        # Selected on the truncation curriculum, not on a warm held-out
+        # split, since short supports are what the protocol reports.
+        score = curriculum_rmse(current().eval(), validation, device)
         if score < best - 1e-5:
             best, waited = score, 0
             best_state = ({k: v.detach().clone()
@@ -1168,15 +1320,16 @@ def train_dropoutnet(factors, fitted_bias, user_preference, attributes_train,
             if waited >= args.dn_patience:
                 break
 
-    print(f"  DropoutNet drop {drop}: held-out RMSE {best:.4f} after "
+    print(f"  DropoutNet drop {drop}: validation RMSE {best:.4f} after "
           f"{epoch + 1} epochs")
     user_net.load_state_dict(best_state[0])
     item_net.load_state_dict(best_state[1])
-    return user_net.eval(), item_net.eval(), best
+    user_net.eval(); item_net.eval()
+    return user_net, item_net, scaler, best
 
 
 def train_gcmc(train, validation, mu, bias, content, n_items, dim,
-               args, device):
+               item_degree, args, device):
     """
     GC-MC on the truncation curriculum, by cross-entropy over the five
     rating levels. Training on the curriculum rather than on full
@@ -1184,12 +1337,14 @@ def train_gcmc(train, validation, mu, bias, content, n_items, dim,
     support, so the model has to meet short supports during training.
     """
     torch.manual_seed(args.seed)
-    net = GCMCNet(n_items, content.shape[1], dim, args.gcmc_levels).to(device)
+    net = GCMCNet(n_items, content.shape[1], dim, args.gcmc_levels,
+                  args.gcmc_hidden, args.gcmc_bases,
+                  args.gcmc_dropout).to(device)
     optimiser = torch.optim.Adam(net.parameters(), lr=args.gcmc_lr,
                                  weight_decay=args.gcmc_decay)
 
     def build():
-        return GCMC(mu, bias, net, content, args.gcmc_levels)
+        return GCMC(mu, bias, net, content, args.gcmc_levels, item_degree)
 
     best, best_state, waited = float("inf"), None, 0
     for epoch in range(args.gcmc_epochs):
@@ -1410,24 +1565,35 @@ def main():
                 chosen = {"item_shrink": lam, "inner_lr": inner,
                           "inner_steps": args.melu_inner_steps,
                           "emb": args.melu_emb, "hidden": args.melu_hidden,
-                          "second_order": args.melu_second_order}
+                          "second_order": not args.melu_first_order}
 
     elif args.baseline == "gcmc":
         lam = args.item_shrink[len(args.item_shrink) // 2]
         bias = item_bias(ratings, train_users, item_index, n_items,
                          mu, lam, device)
         train = training_loader()
+        # Item degrees from the training graph, for the symmetric
+        # normalisation of the convolution.
+        counted = ratings[ratings["user"].isin(set(train_users))]
+        degree = np.zeros(n_items)
+        np.add.at(degree,
+                  np.array([item_index[int(i)] for i in counted["item"]]),
+                  1.0)
+        item_degree = torch.tensor(degree, dtype=torch.float32, device=device)
+
         for dim in args.gcmc_dim:
             model, fitted = train_gcmc(
                 train, validation, mu, bias, content, n_items, dim,
-                args, device)
+                item_degree, args, device)
             score = val_rmse(model)
             print(f"  dim {dim:>4d}   val RMSE {score:.4f}")
             if score < best[0]:
                 best = (score, model)
-                chosen = {"dim": dim, "levels": args.gcmc_levels,
-                          "gcmc_lr": args.gcmc_lr,
-                          "gcmc_decay": args.gcmc_decay}
+                chosen = {"dim": dim, "hidden": args.gcmc_hidden,
+                          "levels": args.gcmc_levels,
+                          "bases": args.gcmc_bases,
+                          "dropout": args.gcmc_dropout,
+                          "gcmc_lr": args.gcmc_lr}
 
     elif args.baseline == "dropoutnet":
         lam = args.item_shrink[len(args.item_shrink) // 2]
@@ -1451,13 +1617,15 @@ def main():
             dtype=torch.float32, device=device)
 
         for drop in args.dn_drop:
-            user_net, item_net, _ = train_dropoutnet(
+            user_net, item_net, scaler, _ = train_dropoutnet(
                 factors, fitted_bias, preference, attributes_train,
                 rows, cols, values, user_bias_train, mu, content,
-                drop, args, device)
+                drop, args, device, validation, fitted_bias, lam_u,
+                args.mf_ridge[len(args.mf_ridge) // 2])
             for ridge in args.mf_ridge:
                 model = DropoutNetModel(mu, fitted_bias, factors, content,
-                                        user_net, item_net, lam_u, ridge)
+                                        user_net, item_net, lam_u, ridge,
+                                        scaler).eval()
                 score = val_rmse(model)
                 print(f"  drop {drop:>4.2f}  ridge {ridge:>6.1f}   "
                       f"val RMSE {score:.4f}")
