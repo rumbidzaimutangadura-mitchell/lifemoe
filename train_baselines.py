@@ -884,8 +884,16 @@ def train_factors_pp(rows, cols, values, seen, n_items, mu, args, device):
     recomputed every step because Y is being learned.
     """
     n_users = seen.shape[0]
-    counts = np.maximum(seen.sum(axis=1, keepdims=True), 1.0)
-    normalised = torch.tensor(seen / np.sqrt(counts), device=device)
+    # The implicit term must not include the item being predicted. During
+    # training the target is always among the user's rated items, so it is
+    # subtracted from the sum and the normaliser drops to |N(u)| - 1. Left
+    # in, the model learns to use "the target is one of mine", which is a
+    # signal the test protocol does not provide, since the support excludes
+    # the query.
+    indicator = torch.tensor(seen, device=device)
+    counts = torch.tensor(seen.sum(axis=1), dtype=torch.float32,
+                          device=device)
+    denominator = (counts - 1.0).clamp(min=1.0).sqrt()
 
     generator = torch.Generator().manual_seed(args.seed)
     order = torch.randperm(len(values), generator=generator).numpy()
@@ -906,16 +914,18 @@ def train_factors_pp(rows, cols, values, seen, n_items, mu, args, device):
     bi = torch.zeros(n_items, device=device).requires_grad_()
     optimiser = torch.optim.Adam([P, Q, Y, bu, bi], lr=args.mf_lr)
 
-    def predict(idx, implicit):
+    def predict(idx, pooled):
         uu, ii = u[idx], i[idx]
+        # Leave-one-out: drop the target's own y before normalising.
+        implicit = (pooled[uu] - Y[ii]) / denominator[uu].unsqueeze(-1)
         return (mu + bu[uu] + bi[ii]
-                + ((P[uu] + implicit[uu]) * Q[ii]).sum(dim=1))
+                + ((P[uu] + implicit) * Q[ii]).sum(dim=1))
 
     best, best_state, waited = float("inf"), None, 0
     for epoch in range(args.mf_epochs):
         optimiser.zero_grad()
-        implicit = normalised @ Y
-        prediction = predict(fit_idx, implicit)
+        pooled = indicator @ Y
+        prediction = predict(fit_idx, pooled)
         error = ((prediction - r[fit_idx]) ** 2).mean()
         uu, ii = u[fit_idx], i[fit_idx]
         penalty = args.mf_reg * (P[uu].pow(2).sum(1).mean()
@@ -927,7 +937,7 @@ def train_factors_pp(rows, cols, values, seen, n_items, mu, args, device):
         optimiser.step()
 
         with torch.no_grad():
-            held = predict(check_idx, normalised @ Y)
+            held = predict(check_idx, indicator @ Y)
             score = ((held - r[check_idx]) ** 2).mean().sqrt().item()
 
         if score < best - 1e-5:
