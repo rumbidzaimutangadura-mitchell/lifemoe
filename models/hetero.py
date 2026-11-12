@@ -15,9 +15,7 @@ Three experts:
              have rated. Aggregating rather than storing is what lets a
              user absent from the graph be served at all.
 
-The gate reads the lifecycle state together with two signals the experts
-themselves produce: how much the few-shot expert improved during its
-inner loop, and how far the zero-shot and warm experts disagree.
+The gate reads the lifecycle state and nothing else.
 
 """
 
@@ -234,7 +232,7 @@ class ExpertWarm(nn.Module):
 class Gate(nn.Module):
    
 
-    def __init__(self, n_features=6, n_experts=3, hidden=32, temperature=1.0):
+    def __init__(self, n_features=4, n_experts=3, hidden=32, temperature=1.0):
         super().__init__()
         self.temperature = float(temperature)
         self.net = nn.Sequential(
@@ -314,7 +312,7 @@ class HeteroMoE(nn.Module):
         self.zero_scale = float(zero_scale)
         self.warm_scale = float(warm_scale)
         self.n_experts = len(self.use_experts)
-        self.gate = Gate(n_features=6, n_experts=self.n_experts,
+        self.gate = Gate(n_features=4, n_experts=self.n_experts,
                          temperature=temperature)
 
        
@@ -359,10 +357,9 @@ class HeteroMoE(nn.Module):
         bu = self.user_bias(support_items, batch["support_ratings"], mask)
         res = self.residuals(support_items, batch["support_ratings"], mask, bu)
 
-        vectors, gain = {}, torch.zeros(n, 1, device=device)
+        vectors = {}
         adapted = initial = None
 
-        
         needed = self.needed_experts(batch)
 
         if self.expert_zero is not None:
@@ -372,7 +369,7 @@ class HeteroMoE(nn.Module):
 
         if self.expert_few is not None:
             if needed["few"]:
-                adapted, initial, gain = self.expert_few(
+                adapted, initial, _ = self.expert_few(
                     support_items, res, mask, batch["attributes"])
                 vectors["few"] = adapted
             else:
@@ -383,16 +380,7 @@ class HeteroMoE(nn.Module):
                                if needed["warm"]
                                else torch.zeros(n, self.d, device=device))
 
-        
-        if "zero" in vectors and "warm" in vectors:
-            disagreement = 1.0 - F.cosine_similarity(
-                vectors["zero"], vectors["warm"], dim=-1).unsqueeze(-1)
-        else:
-            disagreement = torch.zeros(n, 1, device=device)
-
-        features = torch.cat(
-            [batch["state"], gain.detach(), disagreement.detach()], dim=-1)
-        weights = self.gate(features, prior=self.band_prior(batch))
+        weights = self.gate(batch["state"], prior=self.band_prior(batch))
 
        
         weights = weights * self.active.unsqueeze(0)
